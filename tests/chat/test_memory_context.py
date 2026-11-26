@@ -130,6 +130,31 @@ def test_prompt_documents_telegram_markup_and_selected_quotes():
     assert "copied EXACTLY" in reply_tool["description"]
 
 
+def test_prompt_separates_casual_typing_from_real_questions():
+    assert "switching register cleanly between casual chat and real questions" in SYSTEM_PROMPT
+    assert "Casual chat, banter, venting, and jokes:" in SYSTEM_PROMPT
+    assert "Use ALL CAPS freely" in SYSTEM_PROMPT
+    assert "Real questions, facts, code, explanations, or advice:" in SYSTEM_PROMPT
+    assert "drop the caps bursts, sloppy typing, typos, and shorthand clutter completely" in SYSTEM_PROMPT
+    assert "mind-reading their hidden motives" in SYSTEM_PROMPT
+    assert "jumping into unsolicited advice or problem-solving" in SYSTEM_PROMPT
+    assert "don't perform attitude or force a joke" in SYSTEM_PROMPT
+
+
+def test_react_tool_example_emojis_are_all_allowed():
+    from berangaria.tools.schemas import ALLOWED_REACTIONS, TOOLS
+
+    react_desc = next(
+        tool["function"]["description"]
+        for tool in TOOLS
+        if tool["function"]["name"] == "react_to_message"
+    )
+    for emoji in ("👍", "🤣", "😱", "🤡", "🔥"):
+        assert emoji in react_desc
+        assert emoji in ALLOWED_REACTIONS
+    assert "😂" not in react_desc
+
+
 def test_memory_text_keeps_only_user_text():
     assert _build_memory_text("Я использую Fedora") == "Я использую Fedora"
 

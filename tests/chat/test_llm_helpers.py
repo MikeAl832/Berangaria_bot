@@ -879,7 +879,8 @@ def test_shipped_chat_model_is_deepseek_flash():
     assert MODEL == "deepseek-flash"
     assert CHAT_API_URL == "https://api.deepseek.com/chat/completions"
     assert GENERATION_PARAMS.get("temperature") == 1.0
-    assert GENERATION_PARAMS.get("thinking") == {"type": "disabled"}
+    assert GENERATION_PARAMS.get("thinking") == {"type": "enabled"}
+    assert GENERATION_PARAMS.get("reasoning_effort") == "low"
     assert bot_config.SUMMARY_GENERATION_PARAMS.get("thinking") == {"type": "enabled"}
     assert llm_client.PRICE_PROMPT_CACHE_MISS == 0.15
     assert llm_client.PRICE_PROMPT_CACHE_HIT == 0.003

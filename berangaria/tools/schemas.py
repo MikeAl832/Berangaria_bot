@@ -61,7 +61,7 @@ TOOLS = [
             "name": "react_to_message",
             "description": (
                 "Put a real Telegram emoji badge on a message (not in your reply text). "
-                "Use freely to acknowledge emotion: agreement 👍, laughter 😂, shock 😱, trolling 🤡, approval 🔥. "
+                "Use freely to acknowledge emotion: agreement 👍, laughter 🤣, shock 😱, trolling 🤡, approval 🔥. "
                 "Prefer reaction-only (no text) when 'seen, noted' is enough; add text only if you have a specific remark. "
                 "If your whole reply is an emotional beat where you would type 'ржу' / 'жесть' / 'топ', "
                 "call send_sticker(query) instead. "
@@ -177,8 +177,10 @@ TOOLS = [
             "name": "send_messages",
             "description": (
                 "Send 1 to 5 short Telegram bubbles in order, each optionally replying to its own [#N] target. "
-                "Use when your answer genuinely splits into two or more distinct beats, or when addressing "
-                "multiple people/messages in a group. For a single compact thought, reply in plain text instead. "
+                "Call this whenever your reply has two or more distinct beats, a reaction plus a follow-up, "
+                "a shift in thought, or replies to multiple people/messages, instead of separating paragraphs "
+                "with a blank line inside one plain-text reply. Reserve plain text for a single compact thought "
+                "or long structured explanations (code blocks/lists). "
                 "Available after web_search/read_url (address the user who asked, not the tool output). "
                 "Omit reply_to for standalone bubbles. Success ends the turn and discards accompanying plain text; "
                 "do not combine with reply_to_message or send_sticker."

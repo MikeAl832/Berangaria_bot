@@ -39,7 +39,8 @@ max_reply_tokens: 4096
 generation_params:
   temperature: 1.0
   thinking:
-    type: "disabled"
+    type: "enabled"
+  reasoning_effort: "low"
 
 summary_generation_params:
   temperature: 0.3

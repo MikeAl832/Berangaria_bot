@@ -5,7 +5,7 @@ Telegram bot built on Python 3.11 and `python-telegram-bot` (cloud Bot API), des
 ## Stack & Architecture
 
 - **Chat & Summarization Gateway**:
-  - **Default (`chat_provider: "deepseek"`)**: Direct **DeepSeek API** (`deepseek-flash` / DeepSeek V4.1 Flash) — low-latency chat with `thinking: disabled`, scheduled history compression with `thinking: enabled` (`temperature: 0.3`), and native OpenAI-compatible `image_url` vision.
+  - **Default (`chat_provider: "deepseek"`)**: Direct **DeepSeek API** (`deepseek-flash` / DeepSeek V4.1 Flash) — fast chat with `thinking: enabled` (`reasoning_effort: "low"`), scheduled history compression with `thinking: enabled` (`temperature: 0.3`), and native OpenAI-compatible `image_url` vision.
   - **Configurable alternative (`chat_provider: "openrouter"`)**: One-line switch in `config.yaml` with custom `generation_params`, `summary_generation_params`, and optional `openrouter_provider` routing rules.
 - **Web Search & URL Fetching**: Native DeepSeek Search (`POST /v1/tools/search`) and Fetch (`POST /v1/tools/fetch`) APIs with mandatory SSRF validation (HTTP/HTTPS only, no credentials, public global IPs only) and automatic `ddgs` / DNS-pinned direct HTTP fallback.
 - **Strict Long-Term Memory**: Durable SQLite source queue (`memory_sources`) -> DeepSeek candidate extractor -> independent fail-closed DeepSeek verifier with literal `source_quote` provenance -> atomic SQLite registry (`memory_facts`) + Mem0/Qdrant vector index.

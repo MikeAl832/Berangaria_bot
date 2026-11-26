@@ -10,11 +10,12 @@
 "max_context_tokens": 32000               # Максимальная история контекста
 "max_reply_tokens": 4096                  # Максимальный размер ответа
 
-# Параметры генерации обычного чата (для DeepSeek: thinking disabled = быстрый чат).
+# Параметры генерации обычного чата (для DeepSeek: low thinking = быстрый чат с проверкой логики и баблов).
 "generation_params":
   "temperature": 1.0
   "thinking":
-    "type": "disabled"
+    "type": "enabled"
+  "reasoning_effort": "low"
 
 # Параметры генерации для сжатия истории (thinking enabled для качественного резюме).
 "summary_generation_params":
