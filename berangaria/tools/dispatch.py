@@ -96,7 +96,11 @@ async def _set_turn_action(turn, update, action: str) -> None:
         await chat_actions.set_action(action)
         return
     try:
-        await update.message.chat.send_action(action=action)
+        kwargs = {"action": action}
+        thread_id = effective_message_thread_id(getattr(update, "message", None))
+        if thread_id is not None:
+            kwargs["message_thread_id"] = thread_id
+        await update.message.chat.send_action(**kwargs)
     except Exception:
         pass
 

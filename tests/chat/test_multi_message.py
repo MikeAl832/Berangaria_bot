@@ -37,6 +37,33 @@ def test_multi_message_delay_scales_with_length(monkeypatch):
     assert long == pytest.approx(4.0)
 
 
+def test_multi_message_delay_adapts_to_previous_bubble_length(monkeypatch):
+    monkeypatch.setattr(llm_client, "MULTI_MESSAGE_DELAY_MIN", 0.5)
+    monkeypatch.setattr(llm_client, "MULTI_MESSAGE_DELAY_MAX", 3.6)
+    monkeypatch.setattr(llm_client, "MULTI_MESSAGE_DELAY_TOTAL_CAP", 10.0)
+    monkeypatch.setattr(llm_client, "MULTI_MESSAGE_CHARS_PER_SEC", 45.0)
+    monkeypatch.setattr(llm_client.random, "uniform", lambda a, b: 1.0)
+
+    short_then_short = llm_client._multi_message_delay_seconds("ок", prev_text="привет")
+    short_then_long = llm_client._multi_message_delay_seconds(
+        "x" * 180, prev_text="Офигеть, дом."
+    )
+    long_then_short = llm_client._multi_message_delay_seconds(
+        "ну и ладно", prev_text="x" * 180
+    )
+    long_then_long = llm_client._multi_message_delay_seconds(
+        "x" * 180, prev_text="x" * 210
+    )
+
+    assert short_then_short == pytest.approx(0.5)
+    # Short previous bubble caps wait even when next bubble is long (~1.07s).
+    assert 0.9 <= short_then_long <= 1.3
+    # Long previous bubble gives the reader more time before the next bubble lands.
+    assert long_then_short > short_then_long
+    assert long_then_long > long_then_short
+    assert long_then_long == pytest.approx(3.6)
+
+
 def test_split_conversational_bubbles_splits_short_chat_paragraphs():
     text = (
         "Офигеть, дом. С видом на своп.\n\n"

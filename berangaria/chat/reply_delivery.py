@@ -35,6 +35,17 @@ class DeliveryRuntime:
     multi_message_delay_seconds: Callable[..., float]
 
 
+async def _send_typing_action(update: Any, thread_id: int | None) -> None:
+    """Best-effort typing indicator between bubbles, scoped to forum topics."""
+    kwargs: dict[str, Any] = {"action": "typing"}
+    if thread_id is not None:
+        kwargs["message_thread_id"] = thread_id
+    try:
+        await update.message.chat.send_action(**kwargs)
+    except Exception:
+        pass
+
+
 async def delete_turn_status(turn: Any) -> None:
     """Best-effort removal of the transient tool/stream status message."""
     if turn.status_message is None:
@@ -210,13 +221,12 @@ async def deliver_addressed(
         try:
             if delivered:
                 delay = runtime.multi_message_delay_seconds(
-                    message.text, slept_total=slept_total
+                    message.text,
+                    prev_text=delivered[-1].text,
+                    slept_total=slept_total,
                 )
                 if delay > 0:
-                    try:
-                        await update.message.chat.send_action(action="typing")
-                    except Exception:
-                        pass
+                    await _send_typing_action(update, thread_id)
                     await asyncio.sleep(delay)
                     slept_total += delay
 
@@ -310,13 +320,12 @@ async def deliver_multi(
     for index, text in enumerate(cleaned):
         if index > 0:
             delay = runtime.multi_message_delay_seconds(
-                text, slept_total=slept_total
+                text,
+                prev_text=delivered[-1],
+                slept_total=slept_total,
             )
             if delay > 0:
-                try:
-                    await update.message.chat.send_action(action="typing")
-                except Exception:
-                    pass
+                await _send_typing_action(update, thread_id)
                 await asyncio.sleep(delay)
                 slept_total += delay
 

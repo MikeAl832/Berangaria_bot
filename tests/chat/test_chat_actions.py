@@ -160,3 +160,80 @@ def test_send_llm_request_ignores_non_topic_thread_id(monkeypatch):
 
     assert result == "done"
     assert captured["message_thread_id"] is None
+
+
+def test_heartbeat_stops_before_final_delivery(monkeypatch, tmp_path):
+    from berangaria.core import state
+
+    events = []
+
+    class _TrackingHeartbeat(ChatActionHeartbeat):
+        async def stop(self) -> None:
+            events.append("heartbeat_stop")
+            await super().stop()
+
+    chat = _Chat()
+    key = "private_901"
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "state.db"))
+    state.init_db()
+    history = [{"role": "user", "sid": 1, "mid": 10, "content": "[Message: привет]"}]
+    state.histories[key] = history
+    state.chat_tokens.pop(key, None)
+
+    fake_resp = SimpleNamespace(
+        status_code=200,
+        headers={},
+        text="",
+        json=lambda: {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "привет, всё ок"},
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        },
+    )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, *args, **kwargs):
+            return fake_resp
+
+    async def fake_send_message(**kwargs):
+        events.append("send_message")
+        return SimpleNamespace(message_id=55)
+
+    monkeypatch.setattr(llm_client, "ChatActionHeartbeat", _TrackingHeartbeat)
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.memory_store, "memory", None)
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=901, type="private"),
+        effective_user=SimpleNamespace(id=1217938322, first_name="Миша"),
+        message=SimpleNamespace(
+            message_id=10,
+            message_thread_id=None,
+            chat=chat,
+        ),
+    )
+    context = SimpleNamespace(bot=SimpleNamespace(send_message=fake_send_message))
+
+    outcome = asyncio.run(
+        llm_client.send_llm_request(
+            update, context, key, history, "Миша", 1217938322, True
+        )
+    )
+
+    assert outcome == llm_client.TurnOutcome.DELIVERED
+    assert events.index("heartbeat_stop") < events.index("send_message")
+    state.histories.pop(key, None)

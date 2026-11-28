@@ -323,19 +323,19 @@ MULTI_MESSAGE_MAX_TOTAL_CHARS = max(
     min(_as_int(config_yaml.get("multi_message_max_total_chars", 600), 600), 3000),
 )
 MULTI_MESSAGE_DELAY_MIN = max(
-    0.1, min(_as_float(config_yaml.get("multi_message_delay_min", 0.4), 0.4), 5.0)
+    0.1, min(_as_float(config_yaml.get("multi_message_delay_min", 0.5), 0.5), 5.0)
 )
 MULTI_MESSAGE_DELAY_MAX = max(
     MULTI_MESSAGE_DELAY_MIN,
-    min(_as_float(config_yaml.get("multi_message_delay_max", 2.0), 2.0), 10.0),
+    min(_as_float(config_yaml.get("multi_message_delay_max", 3.6), 3.6), 10.0),
 )
 MULTI_MESSAGE_DELAY_TOTAL_CAP = max(
     MULTI_MESSAGE_DELAY_MAX,
-    min(_as_float(config_yaml.get("multi_message_delay_total_cap", 5.0), 5.0), 30.0),
+    min(_as_float(config_yaml.get("multi_message_delay_total_cap", 10.0), 10.0), 30.0),
 )
 # Approximate typing speed used only to scale inter-bubble pause by length.
 MULTI_MESSAGE_CHARS_PER_SEC = max(
-    8.0, min(_as_float(config_yaml.get("multi_message_chars_per_sec", 28.0), 28.0), 80.0)
+    8.0, min(_as_float(config_yaml.get("multi_message_chars_per_sec", 45.0), 45.0), 80.0)
 )
 
 # ========================================

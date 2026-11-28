@@ -293,14 +293,28 @@ def _provider_trace_for_history(
     return trace
 
 
-def _multi_message_delay_seconds(text: str, *, slept_total: float = 0.0) -> float:
-    """Пауза перед следующим bubble: длина + jitter, с общим потолком на ход."""
+def _multi_message_delay_seconds(
+    text: str,
+    *,
+    prev_text: str | None = None,
+    slept_total: float = 0.0,
+) -> float:
+    """Пауза перед следующим bubble: учитывает чтение предыдущего + длину следующего + jitter."""
     remaining = MULTI_MESSAGE_DELAY_TOTAL_CAP - slept_total
     if remaining <= 0:
         return 0.0
-    base = len(text or "") / MULTI_MESSAGE_CHARS_PER_SEC
+    next_base = len(text or "") / MULTI_MESSAGE_CHARS_PER_SEC
+    if prev_text is not None:
+        prev_len = len(prev_text)
+        # Чем длиннее прошлый бабл, тем дольше его читают; короткий прошлый бабл
+        # ограничивает ожидание сверху, чтобы пользователь не зависал в тишине.
+        prev_base = prev_len / 55.0
+        prev_cap = max(MULTI_MESSAGE_DELAY_MIN, 0.9 + prev_len / 75.0)
+        base = min(0.55 * prev_base + 0.45 * next_base, prev_cap)
+    else:
+        base = next_base
     delay = max(MULTI_MESSAGE_DELAY_MIN, min(MULTI_MESSAGE_DELAY_MAX, base))
-    delay *= random.uniform(0.85, 1.15)
+    delay *= random.uniform(0.82, 1.18)
     return max(0.0, min(delay, remaining))
 
 
@@ -563,6 +577,10 @@ async def _run_llm_turn(
 
     async def _delete_turn_status():
         await reply_delivery.delete_turn_status(turn)
+
+    async def _stop_chat_actions():
+        if chat_actions is not None:
+            await chat_actions.stop()
 
     def _delivery_runtime() -> reply_delivery.DeliveryRuntime:
         return reply_delivery.DeliveryRuntime(
@@ -946,6 +964,7 @@ async def _run_llm_turn(
                         api_call_count[key] = api_call_count.get(key, 0) + 1
                         if reply_text:
                             logger.info(f"↩️ [magenta]Ответ реплаем на[/] [#{reply_sid}]")
+                            await _stop_chat_actions()
                             try:
                                 sent_mid = await _deliver(
                                     reply_text,
@@ -1034,6 +1053,7 @@ async def _run_llm_turn(
                         logger.info(
                             f"💬 [magenta]Серия из {len(messages)} сообщений[/]"
                         )
+                        await _stop_chat_actions()
                         receipts = None
                         try:
                             if isinstance(messages[0], OutgoingMessage):
@@ -1144,6 +1164,7 @@ async def _run_llm_turn(
 
                     # Стикер уже в чате — это полный ответ, лишний round-trip к API не нужен.
                     if turn.sticker_sent:
+                        await _stop_chat_actions()
                         api_call_count[key] = api_call_count.get(key, 0) + 1
                         await _save_assistant(
                             "",
@@ -1238,6 +1259,7 @@ async def _run_llm_turn(
                         max_total_chars=MULTI_MESSAGE_MAX_TOTAL_CHARS,
                     )
                 )
+                await _stop_chat_actions()
                 try:
                     if auto_bubbles:
                         logger.info(

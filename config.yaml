@@ -90,10 +90,10 @@
 "multi_message_max": 5                   # Max bubbles per burst (min 2 enforced in code)
 "multi_message_max_chars": 280           # Max characters per bubble
 "multi_message_max_total_chars": 900     # Max total characters across the burst
-"multi_message_delay_min": 0.4           # Min pause between bubbles (seconds)
-"multi_message_delay_max": 2.0           # Max pause between bubbles (seconds)
-"multi_message_delay_total_cap": 8.0     # Cap on sum of all inter-bubble pauses
-"multi_message_chars_per_sec": 28.0      # Scales pause by message length (typing feel)
+"multi_message_delay_min": 0.5           # Min pause between bubbles (seconds)
+"multi_message_delay_max": 3.6           # Max pause between bubbles (seconds)
+"multi_message_delay_total_cap": 10.0    # Cap on sum of all inter-bubble pauses
+"multi_message_chars_per_sec": 45.0      # Scales pause by next-bubble length (typing feel)
 
 # ========================================
 # ⚙️ ПОВЕДЕНИЕ БОТА

@@ -208,10 +208,27 @@ def test_pauses_are_sequential_and_track_total(monkeypatch):
     assert events == ["First", 0.2, "Second", 0.3, "Third"]
     delays = runtime.multi_message_delay_seconds.call_args_list
     assert delays[0].args == ("Second",)
-    assert delays[0].kwargs == {"slept_total": 0.0}
+    assert delays[0].kwargs == {"prev_text": "First", "slept_total": 0.0}
     assert delays[1].args == ("Third",)
-    assert delays[1].kwargs == {"slept_total": 0.2}
+    assert delays[1].kwargs == {"prev_text": "Second", "slept_total": 0.2}
     assert runtime.update.message.chat.send_action.await_count == 2
+
+
+def test_inter_bubble_typing_forwards_forum_topic_thread_id(monkeypatch):
+    runtime = _runtime()
+    runtime.update.message.message_thread_id = 77
+    runtime.update.message.is_topic_message = True
+    runtime.multi_message_delay_seconds.return_value = 0.5
+    monkeypatch.setattr("berangaria.chat.reply_delivery.asyncio.sleep", AsyncMock())
+
+    asyncio.run(
+        deliver_addressed([OutgoingMessage("One"), OutgoingMessage("Two")], None, runtime)
+    )
+
+    runtime.update.message.chat.send_action.assert_awaited_once_with(
+        action="typing",
+        message_thread_id=77,
+    )
 
 
 def test_html_expansion_uses_one_plain_bubble_at_size_boundary():
