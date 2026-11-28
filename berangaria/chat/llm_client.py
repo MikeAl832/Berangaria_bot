@@ -46,6 +46,9 @@ from berangaria.chat.reply_formatting import (
     markdown_to_html as _markdown_to_html,
 )
 from berangaria.chat.reply_formatting import (
+    split_conversational_bubbles as _split_conversational_bubbles,
+)
+from berangaria.chat.reply_formatting import (
     split_for_telegram,
 )
 from berangaria.chat.reply_formatting import (
@@ -73,6 +76,9 @@ from berangaria.config import (
     MULTI_MESSAGE_DELAY_MAX,
     MULTI_MESSAGE_DELAY_MIN,
     MULTI_MESSAGE_DELAY_TOTAL_CAP,
+    MULTI_MESSAGE_MAX,
+    MULTI_MESSAGE_MAX_CHARS,
+    MULTI_MESSAGE_MAX_TOTAL_CHARS,
     OPENROUTER_PROVIDER,
     PRICE_COMPLETION,
     PRICE_PROMPT_CACHE_HIT,
@@ -1218,12 +1224,31 @@ async def _run_llm_turn(
                 # Долговременная память обрабатывается отдельно из SQLite-очереди;
                 # доставка ответа не зависит от extractor/verifier.
 
-                # Модель не выбрала инструмент reply_to_message:
+                # Модель не выбрала инструмент reply_to_message / send_messages:
                 # адресное обращение → реплай на триггер (как раньше);
                 # ambient (случайный пинг) → обычное сообщение без reply.
                 target_mid = update.message.message_id if mentioned else None
+                auto_bubbles = (
+                    None
+                    if finish_reason == 'length' or turn.web_tool_calls > 0
+                    else _split_conversational_bubbles(
+                        reply,
+                        max_bubbles=MULTI_MESSAGE_MAX,
+                        max_chars=MULTI_MESSAGE_MAX_CHARS,
+                        max_total_chars=MULTI_MESSAGE_MAX_TOTAL_CHARS,
+                    )
+                )
                 try:
-                    sent_mid = await _deliver(reply, target_mid, turn.status_message)
+                    if auto_bubbles:
+                        logger.info(
+                            f"💬 [magenta]Авто-серия из {len(auto_bubbles)} баблов[/]"
+                        )
+                        sent_mid, delivered_bubbles = await _deliver_multi(
+                            auto_bubbles, target_mid, turn.status_message
+                        )
+                    else:
+                        sent_mid = await _deliver(reply, target_mid, turn.status_message)
+                        delivered_bubbles = None
                 except Exception as exc:
                     logger.exception(f"❌ Не удалось доставить ответ: {exc}")
                     await _alert(
@@ -1246,6 +1271,29 @@ async def _run_llm_turn(
                     raise ReplyDeliveryError(
                         "Telegram не подтвердил доставку ответа"
                     ) from exc
+                if delivered_bubbles is not None:
+                    if delivered_bubbles:
+                        saved = await _save_assistant(
+                            "\n".join(delivered_bubbles),
+                            provider_message=message,
+                            provider_messages=provider_final_trace,
+                        )
+                        await _remember_bot_mid(saved, sent_mid)
+                        _record_reply(
+                            sent_mid,
+                            target_mid=target_mid,
+                            mode="multi",
+                            bubbles=len(delivered_bubbles),
+                        )
+                        return TurnOutcome.DELIVERED
+                    if turn.reactions_made or turn.stickers_made:
+                        await _save_assistant(
+                            "",
+                            provider_message=message,
+                            provider_messages=provider_final_trace,
+                        )
+                        return TurnOutcome.DELIVERED
+                    return TurnOutcome.FAILED if mentioned else TurnOutcome.SILENT
                 saved = await _save_assistant(
                     reply,
                     provider_message=message,

@@ -142,6 +142,47 @@ _SILENCE_RE = re.compile(
 )
 
 
+_STRUCTURED_BLOCK_RE = re.compile(
+    r"(?m)^[ \t]*(?:>|#{1,6}\s|[-*•]\s|\d+[.)]\s)"
+)
+_STANDALONE_INLINE_CODE_RE = re.compile(r"^`[^`\n]+`$")
+
+
+def split_conversational_bubbles(
+    text: str,
+    *,
+    max_bubbles: int = 5,
+    max_chars: int = 280,
+    max_total_chars: int = 900,
+) -> list[str] | None:
+    """Split a short plain-text reply separated by blank lines into real bubbles.
+
+    Returns ``None`` whenever the reply is a single bubble or contains
+    structured/technical formatting (code blocks, lists, quotes, headings,
+    standalone inline commands, or colon headers) that belongs in one message.
+    """
+    if not isinstance(text, str) or "\n\n" not in text:
+        return None
+    if "```" in text or _STRUCTURED_BLOCK_RE.search(text):
+        return None
+
+    parts = [part.strip() for part in re.split(r"\n{2,}", text.strip()) if part.strip()]
+    if not (2 <= len(parts) <= max_bubbles):
+        return None
+    if sum(len(part) for part in parts) > max_total_chars:
+        return None
+
+    for part in parts:
+        if len(part) > max_chars:
+            return None
+        if part.endswith(":"):
+            return None
+        if _STANDALONE_INLINE_CODE_RE.match(part):
+            return None
+
+    return parts
+
+
 def clean_reply(reply: str) -> str:
     """Remove internal tokens and normalize model silence placeholders."""
     reply = strip_internal_tags(reply)
