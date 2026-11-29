@@ -2,6 +2,9 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
+
+from telegram.error import TimedOut
 
 from berangaria.core import polling_diagnostics as pd
 
@@ -50,3 +53,88 @@ def test_heartbeat_emits_info_and_writes_stamp(tmp_path, monkeypatch, caplog):
     assert sleeps[0] == pd.HEARTBEAT_INTERVAL_SECONDS
     assert stamp.is_file()
     assert any("Polling heartbeat" in r.message for r in caplog.records)
+
+
+def test_get_updates_probe_tracks_empty_polls_and_surfaces_pool_timeout(caplog):
+    calls = 0
+
+    async def fake_get_updates(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ()
+        raise TimedOut("Pool timeout: All connections in the connection pool are occupied.")
+
+    bot = SimpleNamespace(get_updates=fake_get_updates)
+    pd.mark_started(bot_id=77)
+    pd.install_get_updates_probe(bot)
+    # Installing twice is idempotent.
+    pd.install_get_updates_probe(bot)
+
+    assert asyncio.run(bot.get_updates()) == ()
+    snap = pd.snapshot()
+    assert snap.polls_seen == 1
+    assert snap.last_poll_at is not None
+    assert "polls=1" in pd.format_context()
+
+    with caplog.at_level(logging.WARNING):
+        try:
+            asyncio.run(bot.get_updates())
+        except TimedOut:
+            pass
+        try:
+            asyncio.run(bot.get_updates())
+        except TimedOut:
+            pass
+
+    warnings = [r for r in caplog.records if "PoolTimeout" in r.message]
+    # Throttled to once per _POOL_TIMEOUT_WARN_INTERVAL_SECONDS.
+    assert len(warnings) == 1
+    assert pd.snapshot().last_error_type == "TimedOut"
+
+
+def test_heartbeat_exits_when_get_updates_stalls_beyond_threshold(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", tmp_path / "loop_heartbeat")
+    pd.mark_started(bot_id=99)
+    pd.mark_poll_completed()
+    # Simulate getUpdates frozen longer than STALE_POLL_EXIT_SECONDS.
+    monkeypatch.setattr(
+        pd, "_last_poll_at", pd.snapshot().last_poll_at - (pd.STALE_POLL_EXIT_SECONDS + 30)
+    )
+
+    exits = []
+
+    async def fake_sleep(_delay):
+        return None
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(pd.polling_heartbeat_loop(sleep=fake_sleep, exit_fn=exits.append))
+
+    assert exits == [1]
+    assert any(r.levelno == logging.CRITICAL and "Polling stalled" in r.message for r in caplog.records)
+
+
+def test_heartbeat_does_not_exit_on_quiet_night_when_polls_succeed(tmp_path, monkeypatch):
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", tmp_path / "loop_heartbeat")
+    pd.mark_started(bot_id=99)
+    # Started hours ago with zero user updates, but getUpdates returned 5s ago.
+    monkeypatch.setattr(pd, "_started_at", pd.snapshot().started_at - 10_000)
+    pd.mark_poll_completed()
+
+    exits = []
+    ticks = 0
+
+    async def fake_sleep(_delay):
+        nonlocal ticks
+        ticks += 1
+        if ticks >= 2:
+            raise asyncio.CancelledError()
+
+    try:
+        asyncio.run(pd.polling_heartbeat_loop(sleep=fake_sleep, exit_fn=exits.append))
+    except asyncio.CancelledError:
+        pass
+
+    assert exits == []

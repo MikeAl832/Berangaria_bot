@@ -133,4 +133,11 @@ def test_get_updates_http_client_uses_the_same_timeout_budget():
     assert timeout.write == 30.0
     assert timeout.connect == 10.0
     assert timeout.pool == 5.0
+    assert get_updates_request._client_kwargs["limits"].max_connections == 2
     assert get_updates_request is not app.bot.request
+
+
+def test_post_init_installs_get_updates_probe():
+    app = main.build_telegram_application()
+    asyncio.run(app.post_init(app))
+    assert getattr(app.bot.get_updates, "_berangaria_poll_probe", False) is True

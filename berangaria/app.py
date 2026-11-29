@@ -46,6 +46,7 @@ from berangaria.config import (
 from berangaria.core import state
 from berangaria.core import polling_diagnostics
 from berangaria.core import alerts
+from berangaria.core.httpcore_patch import install_httpcore_tunnel_cleanup
 from berangaria.memory import store as memory_store
 from berangaria.chat.handlers import (
     start, clear, stats, ping, top, dashboard, dashboard_callback,
@@ -68,6 +69,8 @@ async def _telegram_post_init(application: Application) -> None:
     bot_user = getattr(bot, "_bot_user", None) if bot is not None else None
     bot_id = getattr(bot_user, "id", None)
     polling_diagnostics.mark_started(bot_id=bot_id)
+    if bot is not None:
+        polling_diagnostics.install_get_updates_probe(bot)
 
 
 async def _summarize_scheduled_keys(keys: list[str]) -> tuple[int, list[str]]:
@@ -288,6 +291,7 @@ async def periodic_memory_flush(bot=None):
 
 def build_telegram_application() -> Application:
     """Use Telegram's cloud Bot API for updates and outgoing messages."""
+    install_httpcore_tunnel_cleanup()
     builder = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
@@ -296,6 +300,7 @@ def build_telegram_application() -> Application:
         .write_timeout(30.0)
         .pool_timeout(5.0)
         .media_write_timeout(120.0)
+        .get_updates_connection_pool_size(2)
         .get_updates_connect_timeout(10.0)
         .get_updates_read_timeout(30.0)
         .get_updates_write_timeout(30.0)
@@ -374,6 +379,7 @@ def register_handlers(app: Application) -> None:
 
 
 def main():
+    install_httpcore_tunnel_cleanup()
     logger.info("🤖 [cyan]Бот запускается...[/]")
 
     # Инициализируем БД, runtime-настройки и сохранённые истории диалогов
