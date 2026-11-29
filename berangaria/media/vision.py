@@ -97,6 +97,15 @@ _IMAGE_PROMPT_CORE = (
 )
 
 
+_STICKER_PROMPT = (
+    "Кратко опиши этот стикер из Telegram одним-двумя короткими предложениями на русском языке "
+    "(желательно до 220 символов) для собеседника в текстовом чате:\n"
+    "- Кто или что изображено (если узнаваемый персонаж или мем — назови), поза и эмоция\n"
+    "- Видимый текст или надпись на стикере процитируй дословно\n"
+    "Пиши сжато, без воды про фон, цвета и без своих шуток. Не начинай со слов «На стикере» или «Изображение показывает»."
+)
+
+
 def _image_prompt(image_count: int = 1) -> str:
     """Vision prompt for one photo or a multi-image album (single Gemini call)."""
     if image_count <= 1:
@@ -220,22 +229,27 @@ async def _gemini_describe_images(
     if not images:
         return ""
 
-    user_text = _image_prompt(len(images))
-    if caption:
-        label = "к альбому" if len(images) > 1 else "к картинке"
-        user_text += (
-            f"\n\nПользователь добавил подпись {label}: «{caption}»\n"
-            "Учитывай её при описании — проверь, совпадает ли подпись с тем, что видишь, "
-            "и используй как подсказку для узнавания персонажей."
-        )
+    is_sticker = len(images) == 1 and caption.startswith("Это стикер из Telegram")
+    if is_sticker:
+        user_text = f"{_STICKER_PROMPT}\n\nКонтекст: {caption}"
+        max_tokens = 256
+    else:
+        user_text = _image_prompt(len(images))
+        if caption:
+            label = "к альбому" if len(images) > 1 else "к картинке"
+            user_text += (
+                f"\n\nПользователь добавил подпись {label}: «{caption}»\n"
+                "Учитывай её при описании — проверь, совпадает ли подпись с тем, что видишь, "
+                "и используй как подсказку для узнавания персонажей."
+            )
+        # Larger album → allow a longer single answer; still one API call.
+        max_tokens = 4096 if len(images) > 1 else 2048
 
     parts: list[dict] = [{"text": user_text}]
     for image_bytes, mime in images:
         b64 = base64.b64encode(image_bytes).decode("utf-8")
         parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
-    # Larger album → allow a longer single answer; still one API call.
-    max_tokens = 4096 if len(images) > 1 else 2048
     payload = {
         "contents": [{
             "role": "user",

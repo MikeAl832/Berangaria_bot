@@ -115,3 +115,19 @@ def test_random_reply_chance_persists_between_restarts(monkeypatch, tmp_path):
 def test_random_reply_chance_validation_rejects_invalid_values(value):
     with pytest.raises(ValueError):
         state.validate_random_reply_chance(value)
+
+
+def test_sticker_description_persists_across_ram_clear(monkeypatch, tmp_path):
+    db_file = tmp_path / "test.db"
+    monkeypatch.setattr(state, "DB_PATH", str(db_file))
+    state.media_description_cache.clear()
+    state.init_db()
+
+    state.cache_sticker_description("stk-uniq-1", "кот в очках с надписью круто", emoji="😎")
+    assert state.get_sticker_description("stk-uniq-1") == "кот в очках с надписью круто"
+
+    # Emulate process restart: RAM cache is empty, SQLite still holds the sticker description.
+    state.media_description_cache.clear()
+    assert state.get_cached_media_description("stk-uniq-1") is None
+    assert state.get_sticker_description("stk-uniq-1") == "кот в очках с надписью круто"
+    assert state.get_cached_media_description("stk-uniq-1") == "кот в очках с надписью круто"

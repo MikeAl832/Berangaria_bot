@@ -25,6 +25,7 @@ from berangaria.config import (
     MAX_MEDIA_ITEMS_IN_CONTEXT,
     MESSAGE_DEBOUNCE_SECONDS,
     OWNER_USER_ID,
+    STICKER_VISION_PROVIDER,
     SUMMARY_INTERVAL,
     VIDEO_MAX_DURATION_SEC,
     VIDEO_MAX_FILE_SIZE_BYTES,
@@ -125,6 +126,7 @@ def _media_runtime() -> media_handlers.MediaRuntime:
         describe_video=describe_video,
         transcribe_audio=transcribe_audio,
         image_vision_provider=IMAGE_VISION_PROVIDER,
+        sticker_vision_provider=STICKER_VISION_PROVIDER,
     )
 
 

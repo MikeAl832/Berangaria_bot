@@ -161,6 +161,54 @@ def cache_media_description(file_unique_id: str, description: str) -> None:
         media_description_cache.popitem(last=False)
 
 
+def get_sticker_description(file_unique_id: str) -> str | None:
+    """Return a cached sticker description from RAM or persistent SQLite cache."""
+    if not file_unique_id:
+        return None
+    cached = get_cached_media_description(file_unique_id)
+    if cached is not None:
+        return cached
+    try:
+        rows = _db_execute(
+            "SELECT description FROM sticker_descriptions WHERE file_unique_id = ?",
+            (file_unique_id,),
+            fetch=True,
+        )
+    except sqlite3.OperationalError:
+        return None
+    if not rows or not rows[0][0]:
+        return None
+    description = str(rows[0][0])
+    cache_media_description(file_unique_id, description)
+    return description
+
+
+def cache_sticker_description(
+    file_unique_id: str,
+    description: str,
+    *,
+    emoji: str = "",
+) -> None:
+    """Persist a sticker description in both RAM LRU and SQLite."""
+    if not file_unique_id or not description:
+        return
+    cache_media_description(file_unique_id, description)
+    now = time.time()
+    try:
+        _db_execute(
+            "INSERT INTO sticker_descriptions "
+            "(file_unique_id, emoji, description, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(file_unique_id) DO UPDATE SET "
+            "emoji = CASE WHEN excluded.emoji != '' THEN excluded.emoji ELSE sticker_descriptions.emoji END, "
+            "description = excluded.description, "
+            "updated_at = excluded.updated_at",
+            (file_unique_id, emoji or "", description, now, now),
+        )
+    except sqlite3.OperationalError:
+        pass
+
+
 # LRU-кэш сырых изображений (base64 + mime) для нативного vision чат-модели.
 # Позволяет не хранить тяжёлый base64 в SQLite histories и не мутировать префикс до суммаризации.
 MEDIA_IMAGE_CACHE_MAX = 500
@@ -345,6 +393,14 @@ def init_db() -> None:
         _db_execute(
             "CREATE INDEX IF NOT EXISTS idx_memory_facts_scope "
             "ON memory_facts(scope, subject_id)"
+        )
+        _db_execute(
+            "CREATE TABLE IF NOT EXISTS sticker_descriptions ("
+            "file_unique_id TEXT PRIMARY KEY, "
+            "emoji TEXT NOT NULL DEFAULT '', "
+            "description TEXT NOT NULL, "
+            "created_at REAL NOT NULL, "
+            "updated_at REAL NOT NULL)"
         )
         _db_execute(
             "UPDATE memory_sources SET status='pending', updated_at=? "

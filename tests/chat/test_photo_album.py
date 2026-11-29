@@ -368,3 +368,86 @@ def test_render_history_does_not_retro_inject_images_into_sent_messages():
         assert rendered[2]["content"][1]["type"] == "image_url"
     finally:
         state.media_image_cache.clear()
+
+
+def test_stickers_use_gemini_and_persistent_cache_while_photos_stay_native(monkeypatch, isolated_db):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from berangaria.chat import media_handlers
+
+    state.media_description_cache.clear()
+    state.media_image_cache.clear()
+    monkeypatch.setattr(handlers, "VISION_MODE", True)
+    monkeypatch.setattr(handlers, "IMAGE_VISION_PROVIDER", "chat")
+    monkeypatch.setattr(handlers, "STICKER_VISION_PROVIDER", "gemini")
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+
+    describe_calls = []
+    queued = []
+
+    async def fake_download(file_id, context, return_bytes=False, **kwargs):
+        return (b"sticker-bytes", "image/webp") if return_bytes else ("c3RpY2tlcg==", "image/webp")
+
+    async def fake_describe(image_bytes, mime, caption=""):
+        describe_calls.append(caption)
+        return "смеющийся кот с подписью лол"
+
+    async def fake_queue(
+        update, context, text, media_description=None, media_kind=None, media_images=None
+    ):
+        queued.append({
+            "text": text,
+            "media_description": media_description,
+            "media_kind": media_kind,
+            "media_images": media_images,
+        })
+
+    monkeypatch.setattr(handlers, "download_media_as_base64", fake_download)
+    monkeypatch.setattr(handlers, "describe_image_bytes", fake_describe)
+    monkeypatch.setattr(handlers, "queue_message", fake_queue)
+
+    sticker_update = SimpleNamespace(
+        message=SimpleNamespace(
+            sticker=SimpleNamespace(
+                file_id="sf1",
+                file_unique_id="stk-persist-1",
+                emoji="😂",
+                is_animated=False,
+                is_video=False,
+                file_size=1234,
+            ),
+            reply_text=AsyncMock(),
+        ),
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=1, type="private"),
+    )
+    context = SimpleNamespace(bot=SimpleNamespace(id=999))
+
+    # First time: calls Gemini Flash and stores in SQLite.
+    asyncio.run(media_handlers.handle_sticker(sticker_update, context, handlers._media_runtime()))
+    assert len(describe_calls) == 1
+    assert queued[-1]["media_images"] is None
+    assert queued[-1]["media_description"] == "смеющийся кот с подписью лол"
+
+    # Simulate restart by clearing RAM caches; second time must hit SQLite with 0 Gemini calls.
+    state.media_description_cache.clear()
+    asyncio.run(media_handlers.handle_sticker(sticker_update, context, handlers._media_runtime()))
+    assert len(describe_calls) == 1
+    assert queued[-1]["media_images"] is None
+    assert queued[-1]["media_description"] == "смеющийся кот с подписью лол"
+
+    # Photos still use native chat vision when image_vision_provider == "chat".
+    photo_update = SimpleNamespace(
+        message=SimpleNamespace(
+            photo=[SimpleNamespace(file_id="pf1", file_unique_id="photo-1", file_size=2000)],
+            media_group_id=None,
+            caption="глянь",
+            reply_text=AsyncMock(),
+        ),
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=1, type="private"),
+    )
+    asyncio.run(media_handlers.handle_media(photo_update, context, handlers._media_runtime()))
+    assert len(describe_calls) == 1
+    assert queued[-1]["media_images"] == [{"id": "photo-1", "mime": "image/webp"}]

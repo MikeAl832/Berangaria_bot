@@ -48,6 +48,7 @@ class MediaRuntime:
     describe_video: Callable[..., Awaitable[str]]
     transcribe_audio: Callable[..., Awaitable[str]]
     image_vision_provider: str = "gemini"
+    sticker_vision_provider: str = "gemini"
 
 
 # Telegram delivers album photos as separate updates with the same
@@ -501,7 +502,7 @@ async def handle_sticker(
         )
         return
 
-    if not sticker.is_video and runtime.image_vision_provider == "chat":
+    if not sticker.is_video and runtime.sticker_vision_provider == "chat":
         try:
             cached_img = state.get_cached_media_image(sticker.file_unique_id)
             if cached_img is not None:
@@ -540,7 +541,8 @@ async def handle_sticker(
             )
             return
 
-    cached = state.get_cached_media_description(sticker.file_unique_id)
+    sticker_kind = "video" if sticker.is_video else "image"
+    cached = state.get_sticker_description(sticker.file_unique_id)
     if cached is not None:
         logger.info("♻️ [dim]Стикер уже разобран ранее, берём из кэша[/]")
         await runtime.queue_message(
@@ -548,12 +550,11 @@ async def handle_sticker(
             context,
             text="",
             media_description=cached,
-            media_kind="image",
+            media_kind=sticker_kind,
         )
         return
 
     sticker_description = None
-    sticker_kind = "image"
     hint = (
         f"Это стикер из Telegram с эмодзи {emoji}."
         if emoji
@@ -561,7 +562,6 @@ async def handle_sticker(
     )
     try:
         if sticker.is_video:
-            sticker_kind = "video"
             video_path, mime, duration = await runtime.download_video_to_file(
                 sticker.file_id, context, file_size=sticker.file_size
             )
@@ -592,8 +592,8 @@ async def handle_sticker(
             else runtime.vision_failed_video
         )
     elif not is_uncacheable_media_description(sticker_description):
-        state.cache_media_description(
-            sticker.file_unique_id, sticker_description
+        state.cache_sticker_description(
+            sticker.file_unique_id, sticker_description, emoji=emoji
         )
 
     await runtime.queue_message(

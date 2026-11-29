@@ -876,6 +876,8 @@ def test_usage_reads_deepseek_prompt_cache_hit_tokens(caplog):
 def test_shipped_chat_model_is_gemini_4_hydrogen_low():
     """Lock the shipped OpenRouter Gemini 4 Hydrogen Flex default model, prices, and sampling."""
     assert bot_config.CHAT_PROVIDER == "openrouter"
+    assert bot_config.IMAGE_VISION_PROVIDER == "chat"
+    assert bot_config.STICKER_VISION_PROVIDER == "gemini"
     assert MODEL == "google/gemini-4-hydrogen"
     assert CHAT_API_URL == "https://openrouter.ai/api/v1/chat/completions"
     assert bot_config.OPENROUTER_PROVIDER == {

@@ -35,8 +35,9 @@
 # 👁️ VISION (Распознавание картинок/видео)
 # ========================================
 "vision_mode": true                      # Включить распознавание изображений и видео
-"image_vision_provider": "chat"          # "chat" = фото/стикеры уходят нативно в чат-модель (image_url); "gemini" = пересказ через Gemini
-"gemini_model": "gemini-3.5-flash-lite"  # Gemini model для видео/аудио и режима image_vision_provider="gemini"
+"image_vision_provider": "chat"          # "chat" = фото уходят нативно в чат-модель (image_url); "gemini" = пересказ через Gemini
+"sticker_vision_provider": "gemini"      # "gemini" = компактный пересказ через Gemini + вечный SQLite-кэш; "chat" = нативно как image_url
+"gemini_model": "gemini-3.5-flash-lite"  # Gemini model для видео/аудио/стикеров и режима image_vision_provider="gemini"
 "gemini_decision_model": "gemini-decision-1" # Gemini Decisions API для памяти и ambient-модуляции
 "gemini_decision_timeout_seconds": 8.0   # Таймаут оффлайн-вызовов Decisions API (секунды)
 "video_max_duration_sec": 300            # Максимальная длительность видео (секунды, лимит Bot API 20 МиБ)

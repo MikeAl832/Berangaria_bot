@@ -195,6 +195,16 @@ if IMAGE_VISION_PROVIDER not in {"chat", "gemini"}:
         "image_vision_provider должен быть 'chat' или 'gemini' "
         f"(получено {IMAGE_VISION_PROVIDER!r})"
     )
+STICKER_VISION_PROVIDER = _str_setting(
+    "BOT_STICKER_VISION_PROVIDER",
+    "sticker_vision_provider",
+    "gemini",
+).strip().lower()
+if STICKER_VISION_PROVIDER not in {"chat", "gemini"}:
+    raise ValueError(
+        "sticker_vision_provider должен быть 'chat' или 'gemini' "
+        f"(получено {STICKER_VISION_PROVIDER!r})"
+    )
 GEMINI_MODEL = config_yaml.get("gemini_model", "gemini-3.5-flash-lite")
 GEMINI_DECISION_MODEL = _str_setting(
     "BOT_GEMINI_DECISION_MODEL",
