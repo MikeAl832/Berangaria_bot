@@ -11,7 +11,13 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from berangaria.analytics import store as analytics_store
+from berangaria.chat.history_rendering import extract_plain_text
 from berangaria.chat.turn_outcome import TurnOutcome
+from berangaria.config import (
+    MEMORY_CONTEXT_PREV_MESSAGES,
+    RANDOM_REPLY_COOLDOWN,
+    RANDOM_REPLY_DECISION_MODE,
+)
 from berangaria.core import state
 from berangaria.core.state import (
     _buffer_lock,
@@ -27,6 +33,9 @@ from berangaria.core.utils import (
     is_low_signal_user_text,
     now_local,
     strip_tiktok_urls,
+)
+from berangaria.core.utils import (
+    should_reply_randomly as _default_should_reply_randomly,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +65,71 @@ class QueueRuntime:
     abandon_memory_sources: Callable[[list[int | None]], Any]
     send_llm_request: Callable[..., Awaitable[TurnOutcome]]
     process_buffered_messages: Callable[..., Awaitable[TurnOutcome]]
+    decide_ambient_reply: Callable[..., Awaitable[Any]] | None = None
+
+
+def _build_memory_context_snippet(
+    key: str,
+    buffer_key: str,
+    reply_to_name: str | None,
+    reply_to_text: str | None,
+    *,
+    user_name: str,
+    max_messages: int,
+) -> str:
+    """Build a short read-only context snippet for interpreting short user replies."""
+    lines: list[str] = []
+    seen_texts: set[str] = set()
+
+    if max_messages > 0:
+        history = histories.get(key) or []
+        picked: list[str] = []
+        for entry in reversed(history):
+            role = entry.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            if role == "user" and entry.get("author_kind") == "bot":
+                continue
+            if role == "user":
+                raw = extract_plain_text(entry.get("content", ""))
+                speaker = entry.get("author_name") or "Собеседник"
+            else:
+                raw = str(entry.get("content") or "").strip()
+                speaker = "Бер"
+            clean = " ".join(raw.split())
+            if not clean or clean in {"(без текста)", "(сообщение без текста)", "без текста", "сообщение без текста"}:
+                continue
+            if clean.startswith(("[Image description:", "[Video description:", "[Audio description:")):
+                continue
+            picked.append(f"{speaker}: {clean[:220]}")
+            seen_texts.add(clean[:220])
+            if len(picked) >= max_messages:
+                break
+        lines.extend(reversed(picked))
+
+    buffered = (message_buffer.get(buffer_key) or {}).get("messages") or []
+    for item in buffered[-2:]:
+        raw = " ".join(str(item.get("text") or "").split())
+        if raw and raw[:220] not in seen_texts:
+            lines.append(f"{user_name}: {raw[:220]}")
+            seen_texts.add(raw[:220])
+
+    reply_clean = " ".join(str(reply_to_text or "").split())
+    if (
+        reply_clean
+        and reply_clean not in {"сообщение без текста", "(сообщение без текста)"}
+        and not reply_clean.startswith(("[Image description", "[Video description", "[Audio description"))
+        and reply_clean[:220] not in seen_texts
+    ):
+        target_name = (reply_to_name or "сообщение").strip()
+        lines.insert(0, f"[Ответ на {target_name}]: {reply_clean[:220]}")
+
+    if not lines:
+        return ""
+    result = "\n".join(lines)
+    if len(result) > 600:
+        result = result[-600:]
+    return result.strip()
 
 
 async def process_buffered_messages(
@@ -134,7 +208,13 @@ async def process_buffered_messages(
 
     message_content = " ".join(message_parts)
     # The lock order is an invariant: whole turn first, short history mutation second.
-    async with get_turn_lock(key):
+    chat_id = update.effective_chat.id
+    activity_token = messages[-1].get("group_activity_token")
+    current_created_at = messages[-1].get("created_at")
+    turn_lock = get_turn_lock(key)
+    await turn_lock.acquire()
+    holds_turn_lock = True
+    try:
         async with get_history_lock(key):
             if key not in histories:
                 histories[key] = []
@@ -176,13 +256,14 @@ async def process_buffered_messages(
                 }
             history.append(entry)
             histories[key] = history
+            history_with_current = list(history)
             touch_activity(key)
             state.save_history(key)
 
         if not mentioned:
             # Не тратим вероятность/cooldown на мусорную реплику: этот gate
             # должен сработать раньше случайного выбора и тем более LLM-вызова.
-            if not media_items and is_low_signal_user_text(combined_text):
+            if not media_items and not combined_images and is_low_signal_user_text(combined_text):
                 logger.info(
                     "🤫 [dim]Ambient пропущен (low-signal):[/] %r (ключ=%s)",
                     (combined_text or "")[:60],
@@ -190,15 +271,62 @@ async def process_buffered_messages(
                 )
                 return TurnOutcome.SILENT
 
-            activity_token = messages[-1].get("group_activity_token")
-            current_created_at = messages[-1].get("created_at")
-            if not runtime.should_reply_randomly(
-                update.effective_chat.id,
-                activity_token,
-                previous_history,
-                current_created_at,
-            ):
-                return TurnOutcome.SILENT
+            use_decision_ambient = (
+                is_group
+                and RANDOM_REPLY_DECISION_MODE != "off"
+                and runtime.decide_ambient_reply is not None
+                and runtime.should_reply_randomly is _default_should_reply_randomly
+            )
+            if use_decision_ambient:
+                if state.random_reply_chance <= 0:
+                    return TurnOutcome.SILENT
+                if not state.is_latest_group_activity(chat_id, activity_token):
+                    return TurnOutcome.SILENT
+                if (
+                    time.monotonic() - state.random_reply_cooldown.get(chat_id, 0)
+                    < RANDOM_REPLY_COOLDOWN
+                ):
+                    return TurnOutcome.SILENT
+
+                # Не держим turn_lock на сетевом запросе в Gemini Decisions.
+                turn_lock.release()
+                holds_turn_lock = False
+                decision = await runtime.decide_ambient_reply(
+                    chat_id=chat_id,
+                    activity_token=activity_token,
+                    previous_history=previous_history,
+                    history_with_current=history_with_current,
+                    current_created_at=current_created_at,
+                )
+                if not decision or not decision.should_reply:
+                    return TurnOutcome.SILENT
+
+                await turn_lock.acquire()
+                holds_turn_lock = True
+                if not state.is_latest_group_activity(chat_id, activity_token):
+                    logger.debug(
+                        "🤫 Ambient отменён после оценки: появилась новая активность (chat=%s)",
+                        chat_id,
+                    )
+                    return TurnOutcome.SILENT
+                now_mono = time.monotonic()
+                if (
+                    now_mono - state.random_reply_cooldown.get(chat_id, 0)
+                    < RANDOM_REPLY_COOLDOWN
+                ):
+                    return TurnOutcome.SILENT
+                history = histories.get(key) or []
+                if not history:
+                    return TurnOutcome.SILENT
+                state.random_reply_cooldown[chat_id] = now_mono
+            else:
+                if not runtime.should_reply_randomly(
+                    chat_id,
+                    activity_token,
+                    previous_history,
+                    current_created_at,
+                ):
+                    return TurnOutcome.SILENT
 
         outcome = await runtime.send_llm_request(
             update, context, key, history, user_name, user_id, mentioned
@@ -206,8 +334,11 @@ async def process_buffered_messages(
         if is_group and mentioned and outcome is TurnOutcome.DELIVERED:
             # Только подтверждённый LLM-ход означает, что Бер действительно
             # «зашла в чат». Ошибка до доставки не включает presence boost.
-            state.mark_bot_present(update.effective_chat.id)
+            state.mark_bot_present(chat_id)
         return outcome
+    finally:
+        if holds_turn_lock:
+            turn_lock.release()
 
 
 async def queue_message(
@@ -297,6 +428,14 @@ async def queue_message(
     )
     memory_source_id = None
     if memory_text:
+        memory_context_text = _build_memory_context_snippet(
+            key,
+            buffer_key,
+            reply_to_name,
+            reply_to_text,
+            user_name=user_name,
+            max_messages=MEMORY_CONTEXT_PREV_MESSAGES,
+        )
         memory_source_id = runtime.enqueue_memory_source(
             scope=key,
             text=memory_text,
@@ -305,6 +444,7 @@ async def queue_message(
             message_id=update.message.message_id,
             created_at=msg_data["created_at"],
             ready=False,
+            context_text=memory_context_text,
         )
     msg_data["memory_source_id"] = memory_source_id
 

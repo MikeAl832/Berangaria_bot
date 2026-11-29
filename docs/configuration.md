@@ -20,7 +20,7 @@ GEMINI_API_KEY=<gemini_api_key>
 |----------|----------|---------|
 | `TELEGRAM_BOT_TOKEN` | Yes | Telegram Bot API authentication (`@BotFather`) |
 | `DEEPSEEK_API_KEY` | Yes | DeepSeek chat, summarization, memory extractor/verifier, and Search/Fetch API |
-| `GEMINI_API_KEY` | Yes | Gemini video/audio understanding, optional fallback image descriptions, and Qdrant embeddings |
+| `GEMINI_API_KEY` | Yes | Gemini video/audio understanding, optional fallback image descriptions, Gemini Decisions (`gemini-decision-1`), and Qdrant embeddings |
 | `OPENROUTER_API_KEY` | Only if `chat_provider: "openrouter"` | OpenRouter Chat Completions gateway |
 
 ---
@@ -64,6 +64,8 @@ openrouter_provider: null
 vision_mode: true
 image_vision_provider: "chat"             # "chat" | "gemini"
 gemini_model: "gemini-3.5-flash-lite"
+gemini_decision_model: "gemini-decision-1"
+gemini_decision_timeout_seconds: 8.0
 video_max_duration_sec: 300
 audio_max_duration_sec: 300
 ```
@@ -99,6 +101,17 @@ web_tool_max_per_turn: 6
 
 ```yaml
 mem0_llm_model: "deepseek-flash"
+memory_verifier_provider: "gemini_decision"  # "gemini_decision" | "deepseek"
+memory_intake_gate_enabled: true
+memory_intake_threshold: 0.45
+memory_verify_threshold: 0.72
+memory_verify_privacy_threshold: 0.80
+memory_verify_key_threshold: 0.65
+memory_retrieval_rerank_enabled: true
+memory_retrieval_threshold: 0.60
+memory_retrieval_timeout_seconds: 2.0
+memory_retrieval_direct_limit: 24
+memory_context_prev_messages: 2
 embedding_model: "gemini-embedding-2"
 embedding_dims: 768
 memory_search_limit: 8
@@ -107,11 +120,30 @@ memory_max_chars: 1200
 memory_flush_interval_seconds: 900
 ```
 
-- Every non-bot, non-forwarded user message is queued in SQLite (`memory_sources`). While a message is still `waiting` or `pending` (before history is frozen/processed), a Telegram edit updates its queued text; once frozen or processed, edits do not rewrite memory.
+- Every non-bot, non-forwarded user message is queued in SQLite (`memory_sources`) along with a short ephemeral `context_text` snippet (up to `memory_context_prev_messages` prior turns + reply quote, cleared after processing). While a message is still `waiting` or `pending` (before history is frozen/processed), a Telegram edit updates its queued text; once frozen or processed, edits do not rewrite memory.
 - Only confirmed turns (`DELIVERED` or intentional `SILENT`) release sources to the background worker; failed/interrupted turns abandon them.
-- `deepseek-flash` extracts candidates with verbatim quotes, an independent verifier approves or discards them fail-closed, and approved facts are committed atomically to SQLite (`memory_facts`) + Mem0/Qdrant (`infer=False`).
+- By default, `gemini-decision-1` acts as an intake gate (`memory_intake_gate_enabled`) before `deepseek-flash` extracts candidates with verbatim `source_quote` provenance, verifies 5 calibrated quality/privacy checks and canonical `fact_key` selection (`memory_verifier_provider: "gemini_decision"`), and reranks retrieved facts against the active dialogue (`memory_retrieval_rerank_enabled`, falling back fail-closed to Mem0 + lexical filtering on timeout/error).
+- Approved facts are committed atomically to SQLite (`memory_facts`) + Mem0/Qdrant (`infer=False`).
 - Changing `embedding_model` or `embedding_dims` requires recreating both `mem0` and `stickers` Qdrant collections.
 - For Docker-free local runs, set `QDRANT_PATH=qdrant_local` in `.env` or your shell: both Mem0 and sticker search share an embedded on-disk Qdrant directory instead of connecting to `QDRANT_HOST:QDRANT_PORT`.
+
+### Group Ambient Reply Modulation
+
+```yaml
+random_reply_chance: 10
+random_reply_decision_mode: "modulate"      # "off" | "shadow" | "gate" | "modulate"
+random_reply_decision_timeout_seconds: 1.2
+random_reply_decision_context_messages: 6
+random_reply_decision_max_chars: 1600
+random_reply_decision_stay_out_threshold: 0.68
+random_reply_decision_followup_threshold: 0.80
+```
+
+- `random_reply_decision_mode` (`BOT_RANDOM_REPLY_DECISION_MODE` env override):
+  - `"modulate"` (default): evaluates the latest group tail via `gemini-decision-1` (without holding `turn_lock`), vetoing private/logistical exchanges (`should_stay_out`), scaling the activity probability by conversational hook quality (`good_hook`), and boosting un-replied `implicit_followup` turns while Ber is actively present. Falls back to the activity formula on timeout/error.
+  - `"gate"`: runs the activity formula first and only calls `gemini-decision-1` to veto bad moments when the roll succeeds.
+  - `"shadow"`: logs `gemini-decision-1` scores without altering the activity formula.
+  - `"off"`: uses only the local activity formula.
 
 ### Stickers & Multi-Message Bursts
 

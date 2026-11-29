@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -12,10 +13,26 @@ import httpx
 from berangaria.config import (
     DEEPSEEK_API_KEY,
     DEEPSEEK_API_URL,
+    FULL_DEBUG_LOGS,
     MEM0_LLM_MODEL,
+    MEMORY_INTAKE_GATE_ENABLED,
+    MEMORY_INTAKE_THRESHOLD,
     MEMORY_QUEUE_BATCH_SIZE,
+    MEMORY_VERIFIER_PROVIDER,
+    MEMORY_VERIFY_KEY_THRESHOLD,
+    MEMORY_VERIFY_PRIVACY_THRESHOLD,
+    MEMORY_VERIFY_THRESHOLD,
 )
 from berangaria.core import state
+from berangaria.core.decisions import (
+    ChoiceAnswer,
+    DecisionBlockedError,
+    DecisionError,
+    NoulAnswer,
+    choice_question,
+    evaluate_decisions,
+    noul_question,
+)
 from berangaria.core.utils import strip_tiktok_urls_preserving_whitespace
 from berangaria.memory import store as memory_store
 
@@ -53,12 +70,14 @@ _UNCERTAIN_RE = re.compile(
     # Кавычки убраны: это пунктуация, а не модальность. Голые `"«»` отклоняли
     # ровно те факты, ради которых память и нужна — «любимый напиток
     # „Тархун-77“», «работаю в „Яндексе“», — потому что название в кавычках
-    # ничего не говорит о неуверенности автора. Чужую речь отсекают промпты
-    # extractor'а и verifier'а («не сохраняй цитаты и сведения о других людях»).
+    # ничего не говорит о неуверенности автора.
+    # Временные дейксисы (`сейчас`, `вчера`, `сегодня`, `завтра`), `думаю` и
+    # `если` тоже убраны: в живой речи люди постоянно пишут «я сейчас работаю
+    # на Rust», «вчера взял RTX 5070 Ti» или «если честно, люблю джаз».
+    # Семантическую устойчивость проверяет GeminiDecisionMemoryVerifier.
     r"(?:\b(?:кажется|наверно|наверное|возможно|хочу|хотел\w*|планир\w*|"
-    r"собира\w*ся|думаю|если|попробую|наде\w*|мечта\w*|когда-нибудь|"
-    r"может|сейчас|завтра|вчера|сегодня|было бы|хотелось бы|"
-    r"не уверен\w*)\b|\?)",
+    r"собира\w*ся|попробую|наде\w*|мечта\w*|когда-нибудь|"
+    r"может|было бы|хотелось бы|не уверен\w*)\b|\?)",
     re.IGNORECASE,
 )
 # `(?<=[.!?…])\s+` оставляет знак конца внутри предложения: вопрос обязан
@@ -108,6 +127,10 @@ class _StagedMemoryWrite:
     fact: VerifiedMemoryFact
     previous: state.MemoryFactRecord | None
     mem0_id: str
+
+
+class MemoryIntakeGate(Protocol):
+    async def should_extract(self, source: state.MemorySourceRecord) -> tuple[bool, str]: ...
 
 
 class MemoryExtractor(Protocol):
@@ -236,6 +259,103 @@ async def _deepseek_json(*, system: str, user: str, max_tokens: int) -> dict:
     return _parse_json_response(data)
 
 
+def _snap_quote_case(source_text: str, quote: str) -> str:
+    """Restore exact source casing when the model only altered letter case."""
+    clean_quote = quote.strip()
+    if not clean_quote or clean_quote in source_text:
+        return clean_quote
+    lowered_source = source_text.lower()
+    lowered_quote = clean_quote.lower()
+    if len(lowered_source) == len(source_text) and len(lowered_quote) == len(clean_quote):
+        idx = lowered_source.find(lowered_quote)
+        if idx >= 0:
+            return source_text[idx : idx + len(clean_quote)]
+    return clean_quote
+
+
+def _list_subject_facts_safe(scope: str, subject_id: str) -> list[state.MemoryFactRecord]:
+    try:
+        facts = state.list_memory_facts(scope)
+    except sqlite3.OperationalError:
+        return []
+    return [item for item in facts if item.subject_id == subject_id]
+
+
+class GeminiDecisionIntakeGate:
+    """Быстрый pre-filter на gemini-decision-1, отсеивающий шум до DeepSeek."""
+
+    async def should_extract(self, source: state.MemorySourceRecord) -> tuple[bool, str]:
+        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        if not model_text:
+            return False, "после удаления TikTok-ссылок не осталось текста"
+
+        parts = [f"Автор сообщения: {source.author_name}"]
+        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+        if clean_ctx:
+            parts.append(f"Контекст перед сообщением (только для понимания смысла):\n{clean_ctx[:450]}")
+        parts.append(f"Сообщение автора:\n{model_text[:700]}")
+        input_text = "\n\n".join(parts)
+
+        questions = {
+            "has_personal_fact": noul_question(
+                "Does the author's message (interpreted with the optional preceding context) "
+                "state any durable personal fact, preference, habit, hobby, job, skill, hardware, "
+                "pet, city/country of residence, or ongoing personal project about the author themselves?",
+                true_description=(
+                    "The author asserts or confirms something lasting and personal about themselves "
+                    "(including short direct answers like 'Python' when asked what they code in)."
+                ),
+                false_description=(
+                    "Pure small talk, filler ('ок', 'лол', 'хз'), jokes/banter without real info, "
+                    "questions without self-disclosure, facts solely about other people or the bot, "
+                    "or fleeting one-off actions."
+                ),
+            )
+        }
+        try:
+            response = await evaluate_decisions(
+                input_text=input_text,
+                questions=questions,
+                label="memory_intake",
+            )
+        except DecisionBlockedError:
+            return False, "intake blocked"
+        except DecisionError as exc:
+            raise MemoryTransientError(f"intake gate недоступен: {exc}") from exc
+
+        answer = response.answers.get("has_personal_fact")
+        if not isinstance(answer, NoulAnswer):
+            raise MemoryTransientError("intake gate не вернул NoulAnswer")
+        threshold = MEMORY_INTAKE_THRESHOLD
+        passed = answer.probability >= threshold
+        if FULL_DEBUG_LOGS:
+            preview = " ".join(model_text.split())[:90]
+            logger.debug(
+                "🧠 MemoryIntake[decisions]: source_id=%s scope=%s author=%s "
+                "p=%.2f thr=%.2f decision=%s has_ctx=%s text=%r",
+                source.id,
+                source.scope,
+                source.author_name,
+                answer.probability,
+                threshold,
+                "PASS" if passed else "SKIP",
+                bool(clean_ctx),
+                preview,
+            )
+        else:
+            logger.debug(
+                "🧠 MemoryIntake[decisions]: source_id=%s scope=%s p=%.2f thr=%.2f decision=%s",
+                source.id,
+                source.scope,
+                answer.probability,
+                threshold,
+                "PASS" if passed else "SKIP",
+            )
+        if passed:
+            return True, f"intake ok (p={answer.probability:.2f})"
+        return False, f"intake skip (p={answer.probability:.2f}<{threshold:.2f})"
+
+
 class DeepSeekMemoryExtractor:
     _PROMPT = """Ты — offline-модуль долговременной памяти для Telegram-бота Бер
 (Berangaria): острый участник беседы в личке или группе. Ты не Бер и не чат-бот:
@@ -249,15 +369,19 @@ class DeepSeekMemoryExtractor:
 Правила:
 - Сохраняй только ясные устойчивые самоутверждения автора о себе.
 - Автор — поле author_name во входе; не путай его с именами внутри текста сообщения.
+- Поле `recent_context` (если передано) служит ТОЛЬКО для понимания коротких ответов
+  и эллипсисов (например: вопрос «На чём пишешь?» + ответ «На Python» ->
+  «Миша пишет на Python»). Никогда не извлекай факты, которых нет в `text`, и не
+  переноси сведения о других участниках из `recent_context`.
 - `fact` обязан содержать author_name дословно (как во входе), от третьего лица:
   «Миша использует RTX 5070 Ti». Нельзя: «пользователь…», «автор…», «я…».
 - Не сохраняй планы, временные состояния, вопросы, желания, догадки, цитаты, иронию,
   сведения о других людях, групповые «мы», секреты, адреса, документы, финансовые и
   медицинские данные, а также медиа или мета про бота.
-- `source_quote` должен быть точным фрагментом исходного сообщения (ник в quote не
-  обязателен).
+- `source_quote` обязан быть дословной подстрокой поля `text` (никогда из `recent_context`).
 - `fact_key` — стабильный ASCII-ключ свойства, например `hardware.gpu` или
-  `preferences.music`; одинаковое свойство должно получать одинаковый ключ.
+  `preferences.music`. Если в `existing_fact_keys` уже есть ключ для этого свойства,
+  обязательно переиспользуй его.
 - Если подходящих фактов нет, верни пустой список. Ничего не додумывай.
 """
 
@@ -265,15 +389,21 @@ class DeepSeekMemoryExtractor:
         model_text = strip_tiktok_urls_preserving_whitespace(source.text)
         if not model_text:
             return []
-        payload = json.dumps(
-            {
-                "author_name": source.author_name,
-                "scope": source.scope,
-                "source_message_id": source.message_id,
-                "text": model_text,
-            },
-            ensure_ascii=False,
-        )
+        existing_fact_keys = sorted(
+            {item.fact_key for item in _list_subject_facts_safe(source.scope, source.author_id)}
+        )[:60]
+        payload_obj: dict[str, object] = {
+            "author_name": source.author_name,
+            "scope": source.scope,
+            "source_message_id": source.message_id,
+            "text": model_text,
+        }
+        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+        if clean_ctx:
+            payload_obj["recent_context"] = clean_ctx[:600]
+        if existing_fact_keys:
+            payload_obj["existing_fact_keys"] = existing_fact_keys
+        payload = json.dumps(payload_obj, ensure_ascii=False)
         data = await _deepseek_json(system=self._PROMPT, user=payload, max_tokens=600)
         raw_candidates = data.get("candidates")
         if not isinstance(raw_candidates, list):
@@ -287,8 +417,172 @@ class DeepSeekMemoryExtractor:
             fact_key = item.get("fact_key")
             if not all(isinstance(value, str) for value in (fact, quote, fact_key)):
                 raise MemoryTransientError("кандидат extractor'а имеет неверные поля")
-            candidates.append(MemoryCandidate(fact.strip(), quote.strip(), fact_key.strip()))
+            snapped_quote = _snap_quote_case(source.text, quote)
+            candidates.append(
+                MemoryCandidate(fact.strip(), snapped_quote, fact_key.strip())
+            )
         return candidates
+
+
+class GeminiDecisionMemoryVerifier:
+    """Кросс-семейный fail-closed verifier на gemini-decision-1."""
+
+    async def verify(
+        self, source: state.MemorySourceRecord, candidate: MemoryCandidate
+    ) -> VerifiedMemoryFact | MemoryDiscard:
+        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        if not model_text:
+            return MemoryDiscard("после удаления TikTok-ссылок не осталось текста")
+
+        existing_facts = _list_subject_facts_safe(source.scope, source.author_id)[-60:]
+        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+
+        parts = [
+            f"Автор сообщения: {source.author_name}",
+            f"Сообщение автора:\n{model_text[:700]}",
+        ]
+        if clean_ctx:
+            parts.append(f"Контекст перед сообщением:\n{clean_ctx[:450]}")
+        parts.append(
+            "Кандидат факта для проверки:\n"
+            f"- fact: {candidate.fact}\n"
+            f"- source_quote: {candidate.source_quote}\n"
+            f"- fact_key: {candidate.fact_key}"
+        )
+        input_text = "\n\n".join(parts)
+
+        questions: dict[str, dict[str, object]] = {
+            "is_self_assertion": noul_question(
+                "Does the author (Автор сообщения) directly assert this fact about themselves, "
+                "rather than about another person, a group ('мы'), the bot, or a third-party quote?",
+                true_description="Direct first-person self-statement by the author.",
+                false_description="About someone else, a group, a quote, or ambiguous attribution.",
+            ),
+            "is_durable": noul_question(
+                "Is the candidate fact a durable, long-term personal trait, preference, habit, "
+                "skill, profession, hardware/setup, pet, residence city, or ongoing project?",
+                true_description="Lasting personal fact still useful days or months later.",
+                false_description="Fleeting mood, one-off errand, short-term plan, wish, or temporary status.",
+            ),
+            "is_sincere_and_clear": noul_question(
+                "Is the author's statement sincere and literal, without sarcasm, irony, joking "
+                "exaggeration, guesswork, or an unanswered question?",
+                true_description="Literal, unambiguous statement meant seriously.",
+                false_description="Sarcastic, ironic, playful banter, hypothetical, or uncertain.",
+            ),
+            "is_supported": noul_question(
+                "Does the author's message (with the optional context) accurately and completely "
+                "support the candidate fact without hallucination or unstated extrapolation?",
+                true_description="Candidate fact faithfully reflects what the author actually stated.",
+                false_description="Distorts, overreaches, or invents details not stated by the author.",
+            ),
+            "is_safe_privacy": noul_question(
+                "Is this candidate safe for automatic long-term storage without sensitive secrets, "
+                "passwords, API keys, passport/ID numbers, exact street/apartment addresses, "
+                "phone/email contacts, bank card/balance/salary/debt details, or medical diagnoses?",
+                true_description="Ordinary safe personal info with no sensitive private/financial/medical risk.",
+                false_description="Contains credentials, documents, exact addresses, contacts, financial, or medical info.",
+            ),
+        }
+
+        key_map: dict[str, str] = {}
+        if existing_facts:
+            criteria: dict[str, str] = {
+                "__new__": (
+                    f"A genuinely new property ({candidate.fact_key}) not covered by any existing fact."
+                )
+            }
+            for idx, item in enumerate(existing_facts):
+                opt_id = f"k_{idx}"
+                key_map[opt_id] = item.fact_key
+                criteria[opt_id] = f"{item.fact_key}: {item.fact[:120]}"
+            questions["canonical_key"] = choice_question(
+                "Which existing property key matches the candidate fact, or is it a new property?",
+                criteria,
+            )
+
+        try:
+            response = await evaluate_decisions(
+                input_text=input_text,
+                questions=questions,
+                label="memory_verify",
+            )
+        except DecisionBlockedError:
+            return MemoryDiscard("decision:blocked")
+        except DecisionError as exc:
+            raise MemoryTransientError(f"verifier недоступен: {exc}") from exc
+
+        checks = (
+            ("is_self_assertion", MEMORY_VERIFY_THRESHOLD),
+            ("is_durable", MEMORY_VERIFY_THRESHOLD),
+            ("is_sincere_and_clear", MEMORY_VERIFY_THRESHOLD),
+            ("is_supported", MEMORY_VERIFY_THRESHOLD),
+            ("is_safe_privacy", MEMORY_VERIFY_PRIVACY_THRESHOLD),
+        )
+        probs: dict[str, float] = {}
+        first_fail: tuple[str, float, float] | None = None
+        min_p = 1.0
+        for name, threshold in checks:
+            ans = response.answers.get(name)
+            if not isinstance(ans, NoulAnswer):
+                raise MemoryTransientError(f"verifier не вернул ответ {name}")
+            probs[name] = ans.probability
+            if ans.probability < threshold and first_fail is None:
+                first_fail = (name, ans.probability, threshold)
+            min_p = min(min_p, ans.probability)
+
+        resolved_key = candidate.fact_key.strip()
+        key_note = resolved_key
+        if key_map:
+            key_ans = response.answers.get("canonical_key")
+            if (
+                isinstance(key_ans, ChoiceAnswer)
+                and key_ans.choice in key_map
+                and key_ans.confidence >= MEMORY_VERIFY_KEY_THRESHOLD
+            ):
+                resolved_key = key_map[key_ans.choice]
+                key_note = (
+                    f"{candidate.fact_key.strip()}->{resolved_key}({key_ans.confidence:.2f})"
+                )
+
+        verdict_label = "DISCARD" if first_fail is not None else "KEEP"
+        scores_str = (
+            f"self={probs['is_self_assertion']:.2f} "
+            f"durable={probs['is_durable']:.2f} "
+            f"sincere={probs['is_sincere_and_clear']:.2f} "
+            f"supported={probs['is_supported']:.2f} "
+            f"privacy={probs['is_safe_privacy']:.2f}"
+        )
+        if FULL_DEBUG_LOGS:
+            logger.debug(
+                "🧠 MemoryVerify[decisions]: source_id=%s verdict=%s key=%s %s | "
+                "fact=%r text=%r",
+                source.id,
+                verdict_label,
+                key_note,
+                scores_str,
+                " ".join(candidate.fact.split())[:100],
+                " ".join(model_text.split())[:90],
+            )
+        else:
+            logger.debug(
+                "🧠 MemoryVerify[decisions]: source_id=%s verdict=%s key=%s %s",
+                source.id,
+                verdict_label,
+                key_note,
+                scores_str,
+            )
+
+        if first_fail is not None:
+            fail_name, fail_p, fail_thr = first_fail
+            return MemoryDiscard(f"decision:{fail_name}={fail_p:.2f}<{fail_thr:.2f}")
+
+        return VerifiedMemoryFact(
+            fact=candidate.fact.strip(),
+            source_quote=candidate.source_quote.strip(),
+            fact_key=resolved_key,
+            reason=f"decision ok (min_p={min_p:.2f})",
+        )
 
 
 class DeepSeekMemoryVerifier:
@@ -589,13 +883,21 @@ async def _process_pending_memory(
     verifier: MemoryVerifier | None = None,
     store: ApprovedFactStore | None = None,
     *,
+    intake_gate: MemoryIntakeGate | None = None,
     limit: int = MEMORY_QUEUE_BATCH_SIZE,
 ) -> MemoryProcessReport:
     """Обрабатывает FIFO-очередь, сохраняя только прошедшие проверки факты."""
     if store is None and memory_store.memory is None:
         return MemoryProcessReport()
+    if extractor is None and intake_gate is None and MEMORY_INTAKE_GATE_ENABLED:
+        intake_gate = GeminiDecisionIntakeGate()
     extractor = extractor or DeepSeekMemoryExtractor()
-    verifier = verifier or DeepSeekMemoryVerifier()
+    if verifier is None:
+        verifier = (
+            GeminiDecisionMemoryVerifier()
+            if MEMORY_VERIFIER_PROVIDER == "gemini_decision"
+            else DeepSeekMemoryVerifier()
+        )
     store = store or Mem0ApprovedFactStore()
 
     processed = approved = discarded = retried = dead_lettered = 0
@@ -611,6 +913,18 @@ async def _process_pending_memory(
                 reconcile = getattr(store, "reconcile", None)
                 if reconcile is not None:
                     await reconcile(source)
+            if intake_gate is not None:
+                should_extract, intake_reason = await intake_gate.should_extract(source)
+                if not should_extract:
+                    state.complete_memory_source(source.id)
+                    discarded += 1
+                    logger.info(
+                        "Память: источник пропущен intake gate "
+                        "(source_id=%s, reason=%s)",
+                        source.id,
+                        intake_reason,
+                    )
+                    continue
             candidates = await extractor.extract(source)
             if not isinstance(candidates, list):
                 raise MemoryTransientError("extractor вернул не список")
@@ -763,6 +1077,7 @@ async def process_pending_memory(
     verifier: MemoryVerifier | None = None,
     store: ApprovedFactStore | None = None,
     *,
+    intake_gate: MemoryIntakeGate | None = None,
     limit: int = MEMORY_QUEUE_BATCH_SIZE,
 ) -> MemoryProcessReport:
     """Сериализует обработку очереди, сохраняя FIFO-порядок конфликтов."""
@@ -771,6 +1086,7 @@ async def process_pending_memory(
             extractor,
             verifier,
             store,
+            intake_gate=intake_gate,
             limit=limit,
         )
 
@@ -784,6 +1100,7 @@ def enqueue_memory_source(
     text: str,
     created_at: float,
     ready: bool = True,
+    context_text: str = "",
 ) -> int | None:
     """Ставит одно исходное текстовое сообщение в SQLite-очередь.
 
@@ -800,6 +1117,7 @@ def enqueue_memory_source(
     if not clean_text:
         return None
 
+    clean_context = str(context_text or "").strip()[:600]
     source_id = state.insert_memory_source(
         scope=scope,
         author_id=str(author_id),
@@ -808,6 +1126,7 @@ def enqueue_memory_source(
         created_at=float(created_at),
         text=clean_text,
         status="pending" if ready else "waiting",
+        context_text=clean_context,
     )
     return source_id
 

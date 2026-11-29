@@ -10,6 +10,7 @@ from telegram.ext import ContextTypes
 
 from berangaria.analytics import store as analytics_store
 from berangaria.chat import analytics_ui, media_handlers, message_queue
+from berangaria.chat.ambient_decision import decide_ambient_reply
 from berangaria.chat.llm_client import send_llm_request, summarize_history
 from berangaria.config import (
     ADMIN_MODE,
@@ -98,6 +99,7 @@ def _queue_runtime() -> message_queue.QueueRuntime:
         abandon_memory_sources=abandon_memory_sources,
         send_llm_request=send_llm_request,
         process_buffered_messages=process_buffered_messages,
+        decide_ambient_reply=decide_ambient_reply,
     )
 
 

@@ -402,3 +402,148 @@ def test_prompts_and_tool_schemas_avoid_ai_slop_punctuation():
         assert "\u2014" not in fn["description"], fn["name"]
         for prop in fn["parameters"]["properties"].values():
             assert "\u2014" not in prop.get("description", ""), fn["name"]
+
+
+def test_rerank_facts_with_decisions_matches_semantically_without_shared_stems(
+    monkeypatch,
+):
+    from berangaria.chat import memory_context
+    from berangaria.core.decisions import DecisionResponse, DecisionUsage, NoulAnswer
+
+    async def fake_eval(**kwargs):
+        return DecisionResponse(
+            answers={
+                "f_0": NoulAnswer(0.91, 0.91),
+                "f_1": NoulAnswer(0.14, 0.86),
+                "f_2": NoulAnswer(0.76, 0.76),
+            },
+            usage=DecisionUsage(55),
+        )
+
+    monkeypatch.setattr(memory_context, "evaluate_decisions", fake_eval)
+
+    block = asyncio.run(
+        memory_context.rerank_facts_with_decisions(
+            dialogue_snippet="Миша: чет киберпанк в 4к подлагивает на ультрах",
+            user_name="Миша",
+            facts=[
+                "Миша использует RTX 5070 Ti",
+                "Миша любит тёмное пиво",
+                "Миша играет в Cyberpunk 2077",
+            ],
+            threshold=0.60,
+            max_chars=1200,
+            search_limit=8,
+            timeout=2.0,
+        )
+    )
+
+    assert block == "- Миша использует RTX 5070 Ti\n- Миша играет в Cyberpunk 2077"
+
+
+def test_run_llm_turn_short_circuits_empty_sqlite_and_falls_back_on_decision_error(
+    monkeypatch, isolated_db
+):
+    from berangaria.chat import llm_client
+    from berangaria.chat.turn_outcome import TurnOutcome
+    from berangaria.core.decisions import DecisionTransientError
+    from berangaria.memory import store as memory_store
+
+    calls = {"mem0": 0, "decisions": 0, "payload": None}
+
+    class FakeMem0:
+        def search(self, query, *, filters, limit):
+            calls["mem0"] += 1
+            return {
+                "results": [
+                    {"id": "m1", "memory": "Миша использует редактор Helix", "score": 0.9}
+                ]
+            }
+
+    async def fake_eval(**kwargs):
+        calls["decisions"] += 1
+        raise DecisionTransientError("timeout")
+
+    async def fake_request_completion(client, payload, headers, turn, runtime):
+        calls["payload"] = payload["messages"]
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            text="",
+            json=lambda: {
+                "choices": [{"message": {"content": "норм"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            },
+        )
+
+    monkeypatch.setattr(memory_store, "memory", FakeMem0())
+    monkeypatch.setattr("berangaria.chat.memory_context.evaluate_decisions", fake_eval)
+    monkeypatch.setattr(
+        llm_client.completion_transport, "request_completion", fake_request_completion
+    )
+    monkeypatch.setattr(llm_client, "save_history", lambda key: True)
+    monkeypatch.setattr(llm_client, "_mark_history_sent_to_provider", lambda *a, **kw: asyncio.sleep(0))
+
+    async def fake_deliver(*args, **kwargs):
+        return 99
+
+    monkeypatch.setattr(llm_client.reply_delivery, "deliver", fake_deliver)
+
+    async def noop_chat_action(*args, **kwargs):
+        return None
+
+    chat = SimpleNamespace(
+        id=42,
+        type="private",
+        send_chat_action=noop_chat_action,
+        send_action=noop_chat_action,
+    )
+    update = SimpleNamespace(
+        effective_chat=chat,
+        effective_user=SimpleNamespace(id=42, first_name="Миша"),
+        message=SimpleNamespace(message_id=10, message_thread_id=None, chat=chat),
+    )
+    history = [
+        {
+            "role": "user",
+            "content": "[User: Миша] [Time: 10:00] [Message: какой у меня редактор Helix]",
+            "sid": 1,
+            "mid": 10,
+            "author_name": "Миша",
+            "provider_sent": True,
+        }
+    ]
+    state.histories["private_42"] = list(history)
+
+    # 1) Empty SQLite -> zero Mem0 and zero Decisions calls.
+    outcome = asyncio.run(
+        llm_client.send_llm_request(
+            update, SimpleNamespace(), "private_42", list(history), "Миша", 42, True
+        )
+    )
+    assert outcome is TurnOutcome.DELIVERED
+    assert calls["mem0"] == 0
+    assert calls["decisions"] == 0
+
+    # 2) Non-empty SQLite + Decisions error -> fail-closed fallback to Mem0 + lexical filter.
+    state.upsert_memory_fact(
+        scope="private_42",
+        subject_id="42",
+        fact_key="software.editor",
+        fact="Миша использует редактор Helix",
+        source_id=1,
+        source_quote="Helix",
+        source_message_id=1,
+        source_created_at=1_725_000_000.0,
+        mem0_id="m1",
+    )
+    state.histories["private_42"] = list(history)
+    outcome = asyncio.run(
+        llm_client.send_llm_request(
+            update, SimpleNamespace(), "private_42", list(history), "Миша", 42, True
+        )
+    )
+    assert outcome is TurnOutcome.DELIVERED
+    assert calls["decisions"] == 1
+    assert calls["mem0"] == 1
+    assert "Миша использует редактор Helix" in calls["payload"][-1]["content"]

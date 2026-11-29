@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import sqlite3
 import ssl
 
 import httpx
@@ -70,6 +71,10 @@ from berangaria.config import (
     MEMORY_MIN_SCORE,
     MEMORY_QUERY_MIN_CHARS,
     MEMORY_QUERY_RECENT_MESSAGES,
+    MEMORY_RETRIEVAL_DIRECT_LIMIT,
+    MEMORY_RETRIEVAL_RERANK_ENABLED,
+    MEMORY_RETRIEVAL_THRESHOLD,
+    MEMORY_RETRIEVAL_TIMEOUT_SECONDS,
     MEMORY_SEARCH_LIMIT,
     MODEL,
     MULTI_MESSAGE_CHARS_PER_SEC,
@@ -95,6 +100,7 @@ from berangaria.config import (
     SUMMARY_INTERVAL as _SUMMARY_INTERVAL,
 )
 from berangaria.core import alerts, state
+from berangaria.core.decisions import DecisionError
 from berangaria.core.state import (
     api_call_count,
     chat_tokens,
@@ -434,8 +440,18 @@ def _is_transient_memory_search_error(exc: BaseException) -> bool:
     )
 
 
-async def _search_mem0_with_retry(query: str, *, key: str) -> dict:
+def _list_approved_facts_safe(scope: str) -> list[state.MemoryFactRecord]:
+    try:
+        return state.list_memory_facts(scope)
+    except sqlite3.OperationalError:
+        return []
+
+
+async def _search_mem0_with_retry(
+    query: str, *, key: str, limit: int | None = None
+) -> dict:
     """Run Mem0 vector search with one fast retry on transient TLS/socket drops."""
+    effective_limit = MEMORY_SEARCH_LIMIT if limit is None else max(1, int(limit))
     for attempt in (1, 2):
         try:
             return await asyncio.wait_for(
@@ -443,7 +459,7 @@ async def _search_mem0_with_retry(query: str, *, key: str) -> dict:
                     memory_store.memory.search,
                     query,
                     filters={"user_id": key},
-                    limit=MEMORY_SEARCH_LIMIT,
+                    limit=effective_limit,
                 ),
                 timeout=15.0,
             )
@@ -489,8 +505,12 @@ async def _run_llm_turn(
         if not state.is_valid_memory_scope(key):
             logger.warning(f"⚠️ [yellow]Невалидный ключ памяти:[/] {key}")
         else:
-            query = _build_memory_search_query(history, user_name)
-            if not query:
+            all_approved = _list_approved_facts_safe(key)
+            query = _build_memory_search_query(history, user_name) if all_approved else ""
+            if not all_approved:
+                if FULL_DEBUG_LOGS:
+                    logger.debug(f"🔍 Поиск памяти пропущен: в SQLite нет фактов (scope={key})")
+            elif not query:
                 if FULL_DEBUG_LOGS:
                     logger.debug(f"🔍 Mem0 поиск пропущен: нет содержательного query (scope={key})")
             else:
@@ -500,24 +520,93 @@ async def _run_llm_turn(
                     results_count = len(approved_results["results"])
                     if FULL_DEBUG_LOGS:
                         logger.debug(f"🔍 Память: общий recall из SQLite (scope={key})")
-                elif memory_store.memory:
-                    if FULL_DEBUG_LOGS:
-                        logger.debug(f"🔍 Mem0 поиск: query='{query[:80]}', scope={key}")
+                    mem_text = _format_memory_block(
+                        approved_results,
+                        query=relevance_query,
+                    )
+                elif MEMORY_RETRIEVAL_RERANK_ENABLED:
+                    dialogue_snippet = memory_context.build_dialogue_snippet(
+                        history,
+                        max_messages=4,
+                        max_chars=1200,
+                        extract_plain_text=_extract_plain_text,
+                    )
+                    mem_results = None
+                    if len(all_approved) <= MEMORY_RETRIEVAL_DIRECT_LIMIT:
+                        candidate_facts = [item.fact for item in all_approved]
+                        results_count = len(candidate_facts)
+                    elif memory_store.memory:
+                        if FULL_DEBUG_LOGS:
+                            logger.debug(f"🔍 Mem0 поиск (rerank): query='{query[:80]}', scope={key}")
+                        wide_limit = max(MEMORY_SEARCH_LIMIT * 2, 16)
+                        mem_results = await _search_mem0_with_retry(
+                            query, key=key, limit=wide_limit
+                        )
+                        results_count = len(mem_results.get("results", []))
+                        approved_results = _filter_approved_memory_results(mem_results, key)
+                        soft_floor = min(MEMORY_MIN_SCORE, 0.25)
+                        candidate_facts = [
+                            item["memory"]
+                            for item in approved_results.get("results", [])
+                            if (item.get("score") or 0.0) >= soft_floor and item.get("memory")
+                        ]
+                    else:
+                        candidate_facts = [
+                            item.fact for item in all_approved[-MEMORY_RETRIEVAL_DIRECT_LIMIT:]
+                        ]
+                        results_count = len(candidate_facts)
 
-                    mem_results = await _search_mem0_with_retry(query, key=key)
-
-                    results_count = len(mem_results.get('results', []))
-                    approved_results = _filter_approved_memory_results(mem_results, key)
+                    if candidate_facts and dialogue_snippet:
+                        try:
+                            mem_text = await memory_context.rerank_facts_with_decisions(
+                                dialogue_snippet=dialogue_snippet,
+                                user_name=user_name,
+                                facts=candidate_facts,
+                                threshold=MEMORY_RETRIEVAL_THRESHOLD,
+                                max_chars=MEMORY_MAX_CHARS,
+                                search_limit=MEMORY_SEARCH_LIMIT,
+                                timeout=MEMORY_RETRIEVAL_TIMEOUT_SECONDS,
+                            )
+                        except (DecisionError, TimeoutError) as exc:
+                            logger.warning(
+                                "⚠️ [yellow]Память: retrieval rerank не удался (%s), "
+                                "фоллбэк в локальный фильтр[/] scope=%s",
+                                exc,
+                                key,
+                            )
+                            if mem_results is not None:
+                                approved_results = _filter_approved_memory_results(mem_results, key)
+                            elif memory_store.memory:
+                                mem_results = await _search_mem0_with_retry(query, key=key)
+                                results_count = len(mem_results.get("results", []))
+                                approved_results = _filter_approved_memory_results(mem_results, key)
+                            else:
+                                approved_results = {"results": []}
+                            mem_text = _format_memory_block(
+                                approved_results,
+                                query=relevance_query,
+                            )
+                    else:
+                        mem_text = ""
                 else:
-                    approved_results = {"results": []}
-                    results_count = 0
-                    if FULL_DEBUG_LOGS:
-                        logger.debug(f"🔍 Mem0 поиск пропущен: хранилище недоступно (scope={key})")
+                    if memory_store.memory:
+                        if FULL_DEBUG_LOGS:
+                            logger.debug(f"🔍 Mem0 поиск: query='{query[:80]}', scope={key}")
 
-                mem_text = _format_memory_block(
-                    approved_results,
-                    query=relevance_query,
-                )
+                        mem_results = await _search_mem0_with_retry(query, key=key)
+
+                        results_count = len(mem_results.get('results', []))
+                        approved_results = _filter_approved_memory_results(mem_results, key)
+                    else:
+                        approved_results = {"results": []}
+                        results_count = 0
+                        if FULL_DEBUG_LOGS:
+                            logger.debug(f"🔍 Mem0 поиск пропущен: хранилище недоступно (scope={key})")
+
+                    mem_text = _format_memory_block(
+                        approved_results,
+                        query=relevance_query,
+                    )
 
                 if mem_text and payload_messages[-1]["role"] == "user":
                     mem_suffix = f"\n\n[Context from memory:\n{mem_text}\n]"

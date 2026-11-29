@@ -196,6 +196,22 @@ if IMAGE_VISION_PROVIDER not in {"chat", "gemini"}:
         f"(получено {IMAGE_VISION_PROVIDER!r})"
     )
 GEMINI_MODEL = config_yaml.get("gemini_model", "gemini-3.5-flash-lite")
+GEMINI_DECISION_MODEL = _str_setting(
+    "BOT_GEMINI_DECISION_MODEL",
+    "gemini_decision_model",
+    "gemini-decision-1",
+).strip() or "gemini-decision-1"
+GEMINI_DECISION_TIMEOUT_SECONDS = max(
+    0.5,
+    min(
+        _float_setting(
+            "BOT_GEMINI_DECISION_TIMEOUT_SECONDS",
+            "gemini_decision_timeout_seconds",
+            8.0,
+        ),
+        30.0,
+    ),
+)
 VIDEO_MAX_DURATION_SEC = config_yaml.get("video_max_duration_sec", 300)
 AUDIO_MAX_DURATION_SEC = config_yaml.get("audio_max_duration_sec", 300)
 _TELEGRAM_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024
@@ -218,6 +234,94 @@ GEMINI_UPLOAD_BACKOFF_MAX = config_yaml.get("gemini_upload_backoff_max", 5.0)
 # 🧠 ПАМЯТЬ (Mem0 + Embeddings)
 # ========================================
 MEM0_LLM_MODEL = config_yaml.get("mem0_llm_model", "deepseek-v4-flash")
+MEMORY_VERIFIER_PROVIDER = _str_setting(
+    "BOT_MEMORY_VERIFIER_PROVIDER",
+    "memory_verifier_provider",
+    "gemini_decision",
+).strip().lower()
+if MEMORY_VERIFIER_PROVIDER not in {"gemini_decision", "deepseek"}:
+    raise ValueError(
+        "memory_verifier_provider должен быть 'gemini_decision' или 'deepseek' "
+        f"(получено {MEMORY_VERIFIER_PROVIDER!r})"
+    )
+MEMORY_INTAKE_GATE_ENABLED = _bool_setting(
+    "BOT_MEMORY_INTAKE_GATE_ENABLED",
+    "memory_intake_gate_enabled",
+    True,
+)
+MEMORY_INTAKE_THRESHOLD = max(
+    0.05,
+    min(
+        _float_setting("BOT_MEMORY_INTAKE_THRESHOLD", "memory_intake_threshold", 0.45),
+        0.99,
+    ),
+)
+MEMORY_VERIFY_THRESHOLD = max(
+    0.5,
+    min(
+        _float_setting("BOT_MEMORY_VERIFY_THRESHOLD", "memory_verify_threshold", 0.72),
+        0.99,
+    ),
+)
+MEMORY_VERIFY_PRIVACY_THRESHOLD = max(
+    0.5,
+    min(
+        _float_setting(
+            "BOT_MEMORY_VERIFY_PRIVACY_THRESHOLD",
+            "memory_verify_privacy_threshold",
+            0.80,
+        ),
+        0.99,
+    ),
+)
+MEMORY_VERIFY_KEY_THRESHOLD = max(
+    0.5,
+    min(
+        _float_setting("BOT_MEMORY_VERIFY_KEY_THRESHOLD", "memory_verify_key_threshold", 0.65),
+        0.99,
+    ),
+)
+MEMORY_RETRIEVAL_RERANK_ENABLED = _bool_setting(
+    "BOT_MEMORY_RETRIEVAL_RERANK_ENABLED",
+    "memory_retrieval_rerank_enabled",
+    True,
+)
+MEMORY_RETRIEVAL_THRESHOLD = max(
+    0.1,
+    min(
+        _float_setting("BOT_MEMORY_RETRIEVAL_THRESHOLD", "memory_retrieval_threshold", 0.60),
+        0.99,
+    ),
+)
+MEMORY_RETRIEVAL_TIMEOUT_SECONDS = max(
+    0.3,
+    min(
+        _float_setting(
+            "BOT_MEMORY_RETRIEVAL_TIMEOUT_SECONDS",
+            "memory_retrieval_timeout_seconds",
+            2.0,
+        ),
+        10.0,
+    ),
+)
+MEMORY_RETRIEVAL_DIRECT_LIMIT = max(
+    0,
+    min(
+        _int_setting(
+            "BOT_MEMORY_RETRIEVAL_DIRECT_LIMIT",
+            "memory_retrieval_direct_limit",
+            24,
+        ),
+        100,
+    ),
+)
+MEMORY_CONTEXT_PREV_MESSAGES = max(
+    0,
+    min(
+        _int_setting("BOT_MEMORY_CONTEXT_PREV_MESSAGES", "memory_context_prev_messages", 2),
+        6,
+    ),
+)
 EMBEDDING_MODEL = config_yaml.get("embedding_model", "gemini-embedding-2")
 EMBEDDING_DIMS = config_yaml.get("embedding_dims", 768)
 MEMORY_SEARCH_LIMIT = config_yaml.get("memory_search_limit", 5)
@@ -387,6 +491,71 @@ RANDOM_REPLY_PRESENCE_MULTIPLIER = max(
     min(
         _as_float(config_yaml.get("random_reply_presence_multiplier", 2.0), 2.0),
         5.0,
+    ),
+)
+RANDOM_REPLY_DECISION_MODE = _str_setting(
+    "BOT_RANDOM_REPLY_DECISION_MODE",
+    "random_reply_decision_mode",
+    "modulate",
+).strip().lower()
+if RANDOM_REPLY_DECISION_MODE not in {"off", "shadow", "gate", "modulate"}:
+    raise ValueError(
+        "random_reply_decision_mode должен быть 'off', 'shadow', 'gate' или 'modulate' "
+        f"(получено {RANDOM_REPLY_DECISION_MODE!r})"
+    )
+RANDOM_REPLY_DECISION_TIMEOUT_SECONDS = max(
+    0.3,
+    min(
+        _float_setting(
+            "BOT_RANDOM_REPLY_DECISION_TIMEOUT_SECONDS",
+            "random_reply_decision_timeout_seconds",
+            1.2,
+        ),
+        5.0,
+    ),
+)
+RANDOM_REPLY_DECISION_CONTEXT_MESSAGES = max(
+    2,
+    min(
+        _int_setting(
+            "BOT_RANDOM_REPLY_DECISION_CONTEXT_MESSAGES",
+            "random_reply_decision_context_messages",
+            6,
+        ),
+        12,
+    ),
+)
+RANDOM_REPLY_DECISION_MAX_CHARS = max(
+    400,
+    min(
+        _int_setting(
+            "BOT_RANDOM_REPLY_DECISION_MAX_CHARS",
+            "random_reply_decision_max_chars",
+            1600,
+        ),
+        4000,
+    ),
+)
+RANDOM_REPLY_DECISION_STAY_OUT_THRESHOLD = max(
+    0.4,
+    min(
+        _float_setting(
+            "BOT_RANDOM_REPLY_DECISION_STAY_OUT_THRESHOLD",
+            "random_reply_decision_stay_out_threshold",
+            0.68,
+        ),
+        0.99,
+    ),
+)
+RANDOM_REPLY_DECISION_FOLLOWUP_THRESHOLD = max(
+    0.5,
+    min(
+        _float_setting(
+            "BOT_RANDOM_REPLY_DECISION_FOLLOWUP_THRESHOLD",
+            "random_reply_decision_followup_threshold",
+            0.80,
+        ),
+        0.99,
     ),
 )
 ADMIN_MODE = config_yaml.get("admin_mode", False)

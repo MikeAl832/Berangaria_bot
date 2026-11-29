@@ -66,6 +66,7 @@ class MemorySourceRecord:
     status: str
     attempts: int
     last_error: str | None
+    context_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -295,12 +296,22 @@ def init_db() -> None:
             "message_id INTEGER NOT NULL, "
             "created_at REAL NOT NULL, "
             "text TEXT NOT NULL, "
+            "context_text TEXT NOT NULL DEFAULT '', "
             "status TEXT NOT NULL DEFAULT 'pending', "
             "attempts INTEGER NOT NULL DEFAULT 0, "
             "last_error TEXT, "
             "queued_at REAL NOT NULL, "
             "updated_at REAL NOT NULL)"
         )
+        _source_cols = {
+            str(col[1])
+            for col in (_db_execute("PRAGMA table_info(memory_sources)", fetch=True) or [])
+        }
+        if "context_text" not in _source_cols:
+            _db_execute(
+                "ALTER TABLE memory_sources "
+                "ADD COLUMN context_text TEXT NOT NULL DEFAULT ''"
+            )
         _db_execute(
             "CREATE INDEX IF NOT EXISTS idx_memory_sources_status "
             "ON memory_sources(status, id)"
@@ -341,7 +352,7 @@ def init_db() -> None:
             (time.time(),),
         )
         _db_execute(
-            "UPDATE memory_sources SET status='abandoned', text='', "
+            "UPDATE memory_sources SET status='abandoned', text='', context_text='', "
             "last_error='turn interrupted before delivery', updated_at=? "
             "WHERE status='waiting'",
             (time.time(),),
@@ -369,6 +380,7 @@ def insert_memory_source(
     created_at: float,
     text: str,
     status: str = "pending",
+    context_text: str = "",
 ) -> int:
     """Долговечно ставит одно сообщение в очередь проверки памяти."""
     if status not in {"pending", "waiting"}:
@@ -378,10 +390,21 @@ def insert_memory_source(
     try:
         cur = conn.execute(
             "INSERT OR IGNORE INTO memory_sources "
-            "(scope, author_id, author_name, message_id, created_at, text, "
+            "(scope, author_id, author_name, message_id, created_at, text, context_text, "
             "status, attempts, queued_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            (scope, author_id, author_name, message_id, created_at, text, status, now, now),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                scope,
+                author_id,
+                author_name,
+                message_id,
+                created_at,
+                text,
+                (context_text or "")[:600],
+                status,
+                now,
+                now,
+            ),
         )
         if cur.rowcount == 0:
             row = conn.execute(
@@ -435,7 +458,7 @@ def abandon_memory_source_by_message(
     conn = _connect()
     try:
         cur = conn.execute(
-            "UPDATE memory_sources SET status='abandoned', text='', "
+            "UPDATE memory_sources SET status='abandoned', text='', context_text='', "
             "last_error='source message deleted before extraction', updated_at=? "
             "WHERE scope=? AND message_id=? AND status IN ('waiting', 'pending')",
             (time.time(), scope, int(message_id)),
@@ -478,7 +501,7 @@ def abandon_memory_sources(source_ids: list[int]) -> int:
     conn = _connect()
     try:
         cur = conn.executemany(
-            "UPDATE memory_sources SET status='abandoned', text='', "
+            "UPDATE memory_sources SET status='abandoned', text='', context_text='', "
             "last_error='turn failed before delivery', updated_at=? "
             "WHERE id=? AND status='waiting'",
             [(time.time(), source_id) for source_id in ids],
@@ -529,7 +552,7 @@ def reap_stale_waiting_sources(max_age_seconds: float) -> int:
     conn = _connect()
     try:
         cur = conn.execute(
-            "UPDATE memory_sources SET status='abandoned', text='', "
+            "UPDATE memory_sources SET status='abandoned', text='', context_text='', "
             "last_error='turn abandoned: waiting past deadline', updated_at=? "
             "WHERE status='waiting' AND updated_at < ?",
             (now, now - max_age_seconds),
@@ -552,6 +575,7 @@ def _memory_source_from_row(row: tuple[Any, ...]) -> MemorySourceRecord:
         status=str(row[7]),
         attempts=int(row[8]),
         last_error=row[9],
+        context_text=str(row[10]) if len(row) > 10 and row[10] is not None else "",
     )
 
 
@@ -559,7 +583,7 @@ def list_memory_sources(status: str | None = None) -> list[MemorySourceRecord]:
     """Возвращает сообщения очереди в исходном порядке."""
     query = (
         "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
-        "status, attempts, last_error FROM memory_sources"
+        "status, attempts, last_error, context_text FROM memory_sources"
     )
     params: tuple[Any, ...] = ()
     if status is not None:
@@ -583,7 +607,7 @@ def claim_memory_sources(limit: int) -> list[MemorySourceRecord]:
         # формирование памяти во всех остальных до перезапуска процесса.
         rows = conn.execute(
             "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
-            "status, attempts, last_error FROM memory_sources AS s "
+            "status, attempts, last_error, context_text FROM memory_sources AS s "
             "WHERE s.status='pending' AND NOT EXISTS ("
             "  SELECT 1 FROM memory_sources AS w "
             "  WHERE w.status='waiting' AND w.scope=s.scope AND w.id<s.id"
@@ -616,8 +640,8 @@ def claim_memory_sources(limit: int) -> list[MemorySourceRecord]:
 def complete_memory_source(source_id: int) -> None:
     """Помечает сообщение обработанным и удаляет полный сырой текст."""
     _db_execute(
-        "UPDATE memory_sources SET status='completed', text='', last_error=NULL, updated_at=? "
-        "WHERE id=?",
+        "UPDATE memory_sources SET status='completed', text='', context_text='', "
+        "last_error=NULL, updated_at=? WHERE id=?",
         (time.time(), source_id),
     )
 
@@ -636,8 +660,8 @@ def fail_memory_source(source_id: int, error: str) -> bool:
     params = (status, str(error)[:500], time.time(), source_id)
     if terminal:
         _db_execute(
-            "UPDATE memory_sources SET status=?, last_error=?, updated_at=?, text='' "
-            "WHERE id=?",
+            "UPDATE memory_sources SET status=?, last_error=?, updated_at=?, "
+            "text='', context_text='' WHERE id=?",
             params,
         )
     else:
@@ -744,7 +768,7 @@ def commit_memory_facts(
             )
         if complete_source_id is not None:
             conn.execute(
-                "UPDATE memory_sources SET status='completed', text='', "
+                "UPDATE memory_sources SET status='completed', text='', context_text='', "
                 "last_error=NULL, updated_at=? WHERE id=?",
                 (now, complete_source_id),
             )

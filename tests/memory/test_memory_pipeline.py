@@ -1567,3 +1567,296 @@ def test_new_self_statement_replaces_same_fact_key(monkeypatch, tmp_path):
     assert [fact.fact for fact in facts] == ["Миша живёт в городе Казань"]
     assert facts[0].mem0_id == "mem0-1"
     assert store.replaced == [("mem0-1", "Миша живёт в городе Казань")]
+
+
+def test_recalibrated_uncertain_re_allows_natural_temporal_and_conversational_facts():
+    for text, fact, quote in (
+        (
+            "Я сейчас работаю на Rust в продакшене",
+            "Миша работает на Rust",
+            "сейчас работаю на Rust",
+        ),
+        (
+            "Вчера взял RTX 5070 Ti себе в комп",
+            "Миша использует RTX 5070 Ti",
+            "Вчера взял RTX 5070 Ti",
+        ),
+        (
+            "Если честно, обожаю тёмное пиво",
+            "Миша любит тёмное пиво",
+            "обожаю тёмное пиво",
+        ),
+        (
+            "Думаю на Python проще всего писать прототипы",
+            "Миша считает, что на Python проще писать прототипы",
+            "на Python проще всего писать прототипы",
+        ),
+    ):
+        _validate_verified_fact(
+            _policy_source(text),
+            VerifiedMemoryFact(fact, quote, "profile.fact", "ok"),
+        )
+
+
+def test_extractor_snaps_case_only_quote_and_sends_recent_context(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "memory.db"))
+    state.init_db()
+
+    from berangaria.memory.pipeline import enqueue_memory_source
+
+    state.upsert_memory_fact(
+        scope="private_42",
+        subject_id="42",
+        fact_key="software.editor",
+        fact="Миша использует Helix",
+        source_id=1,
+        source_quote="Helix",
+        source_message_id=1,
+        source_created_at=1_725_000_000.0,
+        mem0_id="m1",
+    )
+    enqueue_memory_source(
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=950,
+        text="На Rust",
+        created_at=1_725_000_050.0,
+        context_text="Бер: На чём пишешь?",
+    )
+    source = state.list_memory_sources(status="pending")[0]
+    assert source.context_text == "Бер: На чём пишешь?"
+
+    captured = {}
+
+    async def fake_deepseek_json(*, system, user, max_tokens):
+        captured.update(json.loads(user))
+        return {
+            "candidates": [
+                {
+                    "fact": "Миша пишет на Rust",
+                    "source_quote": "на rust",
+                    "fact_key": "skills.language",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(memory_pipeline, "_deepseek_json", fake_deepseek_json)
+    candidates = asyncio.run(DeepSeekMemoryExtractor().extract(source))
+
+    assert captured["recent_context"] == "Бер: На чём пишешь?"
+    assert captured["existing_fact_keys"] == ["software.editor"]
+    assert candidates[0].source_quote == "На Rust"
+
+
+def test_quote_present_only_in_context_text_is_rejected():
+    source = state.MemorySourceRecord(
+        id=1,
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=951,
+        created_at=1_725_000_051.0,
+        text="Ага, точно",
+        status="processing",
+        attempts=1,
+        last_error=None,
+        context_text="Аня: Я живу в Казани",
+    )
+    with pytest.raises(MemoryCandidateRejected, match="доказательная цитата"):
+        _validate_verified_fact(
+            source,
+            VerifiedMemoryFact("Миша живёт в Казани", "живу в Казани", "profile.city", "bad"),
+        )
+
+
+def test_sqlite_migrates_legacy_memory_sources_without_context_text(
+    monkeypatch, tmp_path
+):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE memory_sources ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "scope TEXT NOT NULL, "
+        "author_id TEXT NOT NULL, "
+        "author_name TEXT NOT NULL, "
+        "message_id INTEGER NOT NULL, "
+        "created_at REAL NOT NULL, "
+        "text TEXT NOT NULL, "
+        "status TEXT NOT NULL DEFAULT 'pending', "
+        "attempts INTEGER NOT NULL DEFAULT 0, "
+        "last_error TEXT, "
+        "queued_at REAL NOT NULL, "
+        "updated_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO memory_sources "
+        "(scope, author_id, author_name, message_id, created_at, text, status, attempts, queued_at, updated_at) "
+        "VALUES ('private_42', '42', 'Миша', 1, 100.0, 'Привет', 'pending', 0, 100.0, 100.0)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(state, "DB_PATH", str(db_path))
+    state.init_db()
+
+    rows = state.list_memory_sources("pending")
+    assert len(rows) == 1
+    assert rows[0].context_text == ""
+
+
+def test_gemini_decision_intake_gate_skips_noise_and_clears_source(
+    monkeypatch, tmp_path
+):
+    from berangaria.core.decisions import DecisionResponse, DecisionUsage, NoulAnswer
+    from berangaria.memory.pipeline import (
+        GeminiDecisionIntakeGate,
+        enqueue_memory_source,
+    )
+
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "memory.db"))
+    state.init_db()
+    enqueue_memory_source(
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=952,
+        text="ну лан посмотрим потом",
+        created_at=1_725_000_052.0,
+        context_text="Аня: погнали в игру",
+    )
+
+    async def fake_eval(**kwargs):
+        return DecisionResponse(
+            answers={"has_personal_fact": NoulAnswer(0.12, 0.88)},
+            usage=DecisionUsage(25),
+        )
+
+    class FailExtractor:
+        async def extract(self, source):
+            raise AssertionError("Extractor must be skipped when intake gate rejects")
+
+    class Store:
+        async def save(self, source, fact):
+            raise AssertionError("Store must not be called")
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", fake_eval)
+    report = asyncio.run(
+        process_pending_memory(
+            extractor=FailExtractor(),
+            intake_gate=GeminiDecisionIntakeGate(),
+            store=Store(),
+        )
+    )
+
+    assert report.processed == 1
+    assert report.discarded == 1
+    completed = state.list_memory_sources("completed")[0]
+    assert completed.text == ""
+    assert completed.context_text == ""
+
+
+def test_gemini_decision_verifier_approves_remaps_key_and_rejects_failures(
+    monkeypatch, tmp_path
+):
+    from berangaria.core.decisions import (
+        ChoiceAnswer,
+        DecisionBlockedError,
+        DecisionResponse,
+        DecisionTransientError,
+        DecisionUsage,
+        NoulAnswer,
+    )
+    from berangaria.memory.pipeline import GeminiDecisionMemoryVerifier
+
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "memory.db"))
+    state.init_db()
+    state.upsert_memory_fact(
+        scope="private_42",
+        subject_id="42",
+        fact_key="hardware.gpu",
+        fact="Миша использует RTX 4070",
+        source_id=1,
+        source_quote="RTX 4070",
+        source_message_id=1,
+        source_created_at=1_725_000_000.0,
+        mem0_id="m1",
+    )
+
+    source = state.MemorySourceRecord(
+        id=2,
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=953,
+        created_at=1_725_000_053.0,
+        text="Вчера взял RTX 5070 Ti",
+        status="processing",
+        attempts=1,
+        last_error=None,
+    )
+    candidate = MemoryCandidate(
+        "Миша использует RTX 5070 Ti",
+        "Вчера взял RTX 5070 Ti",
+        "pc.video_card",
+    )
+
+    async def approve_and_remap(**kwargs):
+        return DecisionResponse(
+            answers={
+                "is_self_assertion": NoulAnswer(0.95, 0.95),
+                "is_durable": NoulAnswer(0.90, 0.90),
+                "is_sincere_and_clear": NoulAnswer(0.92, 0.92),
+                "is_supported": NoulAnswer(0.96, 0.96),
+                "is_safe_privacy": NoulAnswer(0.98, 0.98),
+                "canonical_key": ChoiceAnswer(
+                    choice="k_0",
+                    probabilities={"__new__": 0.10, "k_0": 0.90},
+                    confidence=0.90,
+                ),
+            },
+            usage=DecisionUsage(60),
+        )
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", approve_and_remap)
+    verified = asyncio.run(GeminiDecisionMemoryVerifier().verify(source, candidate))
+    assert isinstance(verified, VerifiedMemoryFact)
+    assert verified.fact_key == "hardware.gpu"
+
+    async def fail_sincere(**kwargs):
+        return DecisionResponse(
+            answers={
+                "is_self_assertion": NoulAnswer(0.95, 0.95),
+                "is_durable": NoulAnswer(0.90, 0.90),
+                "is_sincere_and_clear": NoulAnswer(0.30, 0.70),
+                "is_supported": NoulAnswer(0.96, 0.96),
+                "is_safe_privacy": NoulAnswer(0.98, 0.98),
+                "canonical_key": ChoiceAnswer("__new__", {"__new__": 0.9, "k_0": 0.1}, 0.9),
+            },
+            usage=DecisionUsage(60),
+        )
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", fail_sincere)
+    discarded = asyncio.run(GeminiDecisionMemoryVerifier().verify(source, candidate))
+    assert isinstance(discarded, MemoryDiscard)
+    assert "is_sincere_and_clear" in discarded.reason
+
+    async def blocked(**kwargs):
+        raise DecisionBlockedError("safety")
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", blocked)
+    blocked_res = asyncio.run(GeminiDecisionMemoryVerifier().verify(source, candidate))
+    assert isinstance(blocked_res, MemoryDiscard)
+    assert blocked_res.reason == "decision:blocked"
+
+    async def transient(**kwargs):
+        raise DecisionTransientError("503")
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", transient)
+    with pytest.raises(MemoryTransientError):
+        asyncio.run(GeminiDecisionMemoryVerifier().verify(source, candidate))

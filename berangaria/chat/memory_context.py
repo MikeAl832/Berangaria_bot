@@ -1,17 +1,23 @@
 """Build and validate long-term-memory context for chat requests."""
 
+import logging
 import re
 from collections.abc import Callable
 
+from berangaria.config import FULL_DEBUG_LOGS
 from berangaria.core import state
+from berangaria.core.decisions import NoulAnswer, evaluate_decisions, noul_question
 from berangaria.core.utils import is_low_signal_user_text
+
+logger = logging.getLogger(__name__)
 
 _MEMORY_TERM_RE = re.compile(r"[^\W_]{4,}", flags=re.UNICODE)
 _MEMORY_RECALL_RE = re.compile(
-    r"\b(?:что|чего)\s+ты\s+(?:обо?\s+мне|про\s+меня)\s+помни\w*|"
-    r"\bчто\s+ты\s+знаешь\s+(?:обо?\s+мне|про\s+меня)|"
+    r"\b(?:что|чего)\s+ты(?:\s+(?:вообще|там|тут|уже))?\s+"
+    r"(?:(?:обо?\s+мне|про\s+меня)\s+(?:помни\w*|знае\w*)|"
+    r"(?:помни\w*|знае\w*)\s+(?:обо?\s+мне|про\s+меня))|"
     r"\b(?:расскажи|напомни)\w*(?:\s+мне)?\s+"
-    r"(?:обо?\s+мне|про\s+меня)",
+    r"(?:что\s+ты\s+(?:помни\w*|знае\w*)\s+)?(?:обо?\s+мне|про\s+меня)",
     flags=re.IGNORECASE,
 )
 _MEMORY_STOP_WORDS = {
@@ -198,3 +204,160 @@ def filter_approved_results(mem_results: dict, scope: str) -> dict:
         seen_ids.add(memory_id)
         results.append(item)
     return {"results": results}
+
+
+def build_dialogue_snippet(
+    history: list,
+    *,
+    max_messages: int = 4,
+    max_chars: int = 1200,
+    extract_plain_text: Callable[[object], str],
+) -> str:
+    """Build a compact recent-dialogue snippet for semantic memory relevance."""
+    picked: list[str] = []
+    for entry in reversed(history or []):
+        role = entry.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        if role == "user":
+            plain = extract_plain_text(entry.get("content", ""))
+            speaker = entry.get("author_name") or "Собеседник"
+        else:
+            plain = str(entry.get("content") or "").strip()
+            speaker = "Бер"
+        clean = " ".join(plain.split())
+        if not clean or clean in {
+            "(без текста)",
+            "(сообщение без текста)",
+            "без текста",
+            "сообщение без текста",
+        }:
+            continue
+        if clean.startswith(("[Image description:", "[Video description:", "[Audio description:")):
+            continue
+        picked.append(f"{speaker}: {clean[:280]}")
+        if len(picked) >= max_messages:
+            break
+    if not picked:
+        return ""
+    snippet = "\n".join(reversed(picked))
+    if len(snippet) > max_chars:
+        snippet = snippet[-max_chars:]
+    return snippet.strip()
+
+
+def format_ranked_facts(
+    facts: list[tuple[str, float]],
+    *,
+    max_chars: int,
+    search_limit: int,
+) -> str:
+    """Format ranked `(fact, score)` pairs within the memory block budget."""
+    deduped: dict[str, float] = {}
+    for raw_fact, score in facts:
+        clean = (raw_fact or "").strip()
+        if not clean:
+            continue
+        if clean not in deduped or score > deduped[clean]:
+            deduped[clean] = score
+    ordered = sorted(deduped.items(), key=lambda item: item[1], reverse=True)
+    lines: list[str] = []
+    total = 0
+    for fact, _score in ordered:
+        line = f"- {fact}"
+        if total + len(line) > max_chars:
+            break
+        lines.append(line)
+        total += len(line)
+        if len(lines) >= search_limit:
+            break
+    return "\n".join(lines)
+
+
+async def rerank_facts_with_decisions(
+    *,
+    dialogue_snippet: str,
+    user_name: str,
+    facts: list[str],
+    threshold: float,
+    max_chars: int,
+    search_limit: int,
+    timeout: float,
+) -> str:
+    """Score candidate facts against recent dialogue via Gemini Decisions."""
+    unique_facts: list[str] = []
+    seen: set[str] = set()
+    for raw_fact in facts:
+        clean = (raw_fact or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            unique_facts.append(clean)
+        if len(unique_facts) >= 30:
+            break
+
+    if not unique_facts or not (dialogue_snippet or "").strip():
+        return ""
+
+    input_text = (
+        f"Текущий собеседник: {user_name}\n\n"
+        f"Последние реплики диалога (нижняя — самая свежая):\n{dialogue_snippet}"
+    )
+    questions = {
+        f"f_{idx}": noul_question(
+            "Is recalling this stored fact genuinely relevant and useful for responding "
+            f"naturally to the latest message in the dialogue?\nFact: {fact}",
+            true_description=(
+                "Topically connected to the latest message or directly helpful for the reply."
+            ),
+            false_description=(
+                "Unrelated to the current topic, random background noise, or forced."
+            ),
+        )
+        for idx, fact in enumerate(unique_facts)
+    }
+
+    response = await evaluate_decisions(
+        input_text=input_text,
+        questions=questions,
+        timeout=timeout,
+        label="memory_retrieval",
+    )
+    scored: list[tuple[str, float]] = []
+    audit_entries: list[str] = []
+    for idx, fact in enumerate(unique_facts):
+        answer = response.answers.get(f"f_{idx}")
+        prob = answer.probability if isinstance(answer, NoulAnswer) else 0.0
+        kept = isinstance(answer, NoulAnswer) and prob >= threshold
+        if kept:
+            scored.append((fact, prob))
+        if FULL_DEBUG_LOGS:
+            tag = "KEEP" if kept else "SKIP"
+            audit_entries.append(f"[{tag} {prob:.2f}] {fact[:80]}")
+
+    if FULL_DEBUG_LOGS:
+        last_line = next(
+            (line.strip() for line in reversed(dialogue_snippet.splitlines()) if line.strip()),
+            "",
+        )
+        logger.debug(
+            "🧠 MemoryRetrieval[decisions]: thr=%.2f kept=%d/%d user=%s query=%r | %s",
+            threshold,
+            len(scored),
+            len(unique_facts),
+            user_name,
+            last_line[:90],
+            "; ".join(audit_entries),
+        )
+    else:
+        logger.debug(
+            "🧠 MemoryRetrieval[decisions]: thr=%.2f kept=%d/%d",
+            threshold,
+            len(scored),
+            len(unique_facts),
+        )
+
+    return format_ranked_facts(
+        scored,
+        max_chars=max_chars,
+        search_limit=search_limit,
+    )
