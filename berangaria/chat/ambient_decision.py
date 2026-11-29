@@ -137,6 +137,8 @@ def compute_modulated_chance(
         return 0.0, "stay_out"
 
     if is_followup:
+        if scores.implicit_followup >= 0.90 and scores.stay_out < stay_out_threshold:
+            return 100.0, "implicit_followup"
         return min(95.0, max(base_chance * 3.0, 85.0)), "implicit_followup"
 
     if scores.good_hook < 0.30:

@@ -62,6 +62,18 @@ def test_compute_modulated_chance_handles_stay_out_hook_and_followup():
     assert boosted >= 85.0
     assert reason == "implicit_followup"
 
+    guaranteed, reason = compute_modulated_chance(
+        base_chance=3.18,
+        raw_config_base=10,
+        presence_active=True,
+        recent_assistant_present=True,
+        scores=AmbientDecisionScores(stay_out=0.04, good_hook=0.79, implicit_followup=0.97),
+        stay_out_threshold=0.68,
+        followup_threshold=0.80,
+    )
+    assert guaranteed == 100.0
+    assert reason == "implicit_followup"
+
     # Without active bot presence, implicit_followup must not bypass stay_out or boost.
     no_presence, reason = compute_modulated_chance(
         base_chance=10.0,
