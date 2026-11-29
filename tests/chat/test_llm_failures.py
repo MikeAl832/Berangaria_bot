@@ -382,9 +382,9 @@ def test_streaming_preview_finishes_with_persisted_delivery(monkeypatch, tmp_pat
     assert history[-1]["mid"] == 99
     assert history[0]["provider_sent"] is True
     assert history[-1]["provider_sent"] is False
-    assert "session_id" not in payloads[0]
+    assert payloads[0]["session_id"]
+    assert payloads[0]["session_id"] == captured_headers[0]["x-session-id"]
     assert "provider" not in payloads[0]
-    assert "x-session-id" not in captured_headers[0]
 
     state.histories.clear()
     state.load_all_histories()
@@ -801,7 +801,7 @@ def test_search_round_keeps_temperature_when_reasoning_is_on(monkeypatch, tmp_pa
         monkeypatch, tmp_path, "web_search", '{"query": "курс евро"}'
     )
     assert posts[1]["temperature"] == llm_client.GENERATION_PARAMS["temperature"]
-    assert posts[1]["thinking"] == llm_client.GENERATION_PARAMS["thinking"]
+    assert posts[1]["reasoning"] == llm_client.GENERATION_PARAMS["reasoning"]
     provider_messages = history[-1]["provider_messages"]
     assert [message["role"] for message in provider_messages] == [
         "assistant", "tool", "assistant",

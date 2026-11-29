@@ -714,11 +714,11 @@ def test_successful_summary_returns_new_list_and_pins_meta(monkeypatch):
     assert captured["url"] == llm_client.CHAT_API_URL
     assert captured["headers"]["Authorization"].startswith("Bearer ")
     assert captured["payload"]["model"] == llm_client.MODEL
-    assert captured["payload"]["thinking"] == {"type": "enabled"}
+    assert captured["payload"]["reasoning"] == {"effort": "medium"}
     assert captured["payload"]["temperature"] == 0.3
     assert captured["payload"]["max_tokens"] == 8192
     assert "provider" not in captured["payload"]
-    assert "session_id" not in captured["payload"]
+    assert captured["payload"]["session_id"] == captured["headers"]["x-session-id"]
     assert captured["timeout"] == 120.0
 
 
@@ -873,19 +873,18 @@ def test_usage_reads_deepseek_prompt_cache_hit_tokens(caplog):
     assert "кэш-чтение=[cyan]800[/]" in caplog.text
 
 
-def test_shipped_chat_model_is_deepseek_flash():
-    """Lock the shipped DeepSeek default model, prices, and sampling."""
-    assert bot_config.CHAT_PROVIDER == "deepseek"
-    assert MODEL == "deepseek-flash"
-    assert CHAT_API_URL == "https://api.deepseek.com/chat/completions"
+def test_shipped_chat_model_is_gemini_4_hydrogen_low():
+    """Lock the shipped OpenRouter Gemini 4 Hydrogen default model, prices, and sampling."""
+    assert bot_config.CHAT_PROVIDER == "openrouter"
+    assert MODEL == "google/gemini-4-hydrogen"
+    assert CHAT_API_URL == "https://openrouter.ai/api/v1/chat/completions"
     assert GENERATION_PARAMS.get("temperature") == 1.0
-    assert GENERATION_PARAMS.get("thinking") == {"type": "enabled"}
-    assert GENERATION_PARAMS.get("reasoning_effort") == "high"
-    assert bot_config.SUMMARY_GENERATION_PARAMS.get("thinking") == {"type": "enabled"}
-    assert llm_client.PRICE_PROMPT_CACHE_MISS == 0.15
-    assert llm_client.PRICE_PROMPT_CACHE_HIT == 0.003
-    assert llm_client.PRICE_PROMPT_CACHE_WRITE == 0.15
-    assert llm_client.PRICE_COMPLETION == 0.60
+    assert GENERATION_PARAMS.get("reasoning") == {"effort": "low"}
+    assert bot_config.SUMMARY_GENERATION_PARAMS.get("reasoning") == {"effort": "medium"}
+    assert llm_client.PRICE_PROMPT_CACHE_MISS == 1.50
+    assert llm_client.PRICE_PROMPT_CACHE_HIT == 0.075
+    assert llm_client.PRICE_PROMPT_CACHE_WRITE == 0.0833
+    assert llm_client.PRICE_COMPLETION == 7.50
 
 
 def test_chat_session_id_is_stable_opaque_and_scope_specific():

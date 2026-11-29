@@ -1,27 +1,26 @@
 # ========================================
-# 🤖 ОСНОВНАЯ МОДЕЛЬ (DeepSeek Direct или OpenRouter)
+# 🤖 ОСНОВНАЯ МОДЕЛЬ (OpenRouter → Gemini 4 Hydrogen)
 # ========================================
 # chat_provider:
 #   "deepseek"   — прямой DeepSeek API (DEEPSEEK_API_KEY / API_KEY)
 #   "openrouter" — OpenRouter Chat Completions (OPENROUTER_API_KEY)
-"chat_provider": "deepseek"
-"model": "deepseek-flash"
-"chat_api_url": "https://api.deepseek.com/chat/completions"
+"chat_provider": "openrouter"
+"model": "google/gemini-4-hydrogen"
+"chat_api_url": "https://openrouter.ai/api/v1/chat/completions"
 "max_context_tokens": 32000               # Максимальная история контекста
 "max_reply_tokens": 4096                  # Максимальный размер ответа
 
-# Параметры генерации обычного чата (для DeepSeek: high thinking = внимательнее к спикерам, контексту и баблам).
+# Параметры генерации обычного чата (Gemini 4 Hydrogen: reasoning.effort = low для живого и быстрого чата).
 "generation_params":
   "temperature": 1.0
-  "thinking":
-    "type": "enabled"
-  "reasoning_effort": "high"
+  "reasoning":
+    "effort": "low"
 
-# Параметры генерации для сжатия истории (thinking enabled для качественного резюме).
+# Параметры генерации для сжатия истории (medium reasoning для точного резюме).
 "summary_generation_params":
   "temperature": 0.3
-  "thinking":
-    "type": "enabled"
+  "reasoning":
+    "effort": "medium"
 
 # Опциональные правила маршрутизации провайдера (используются только при chat_provider: "openrouter").
 "openrouter_provider": null
@@ -152,10 +151,10 @@
 # ========================================
 # 💰 ЦЕНЫ основной чат-модели (за 1M токенов)
 # ========================================
-# deepseek-flash (DeepSeek V4.1 Flash, off-peak базовые тарифы):
-# вход $0.15 / кэш-чтение $0.003 / выход $0.60.
+# google/gemini-4-hydrogen (OpenRouter):
+# вход $1.50 / кэш-чтение $0.075 / кэш-запись $0.0833 / выход $7.50.
 # Если провайдер (напр. OpenRouter) вернул usage.cost, он имеет приоритет над оценкой.
-"price_prompt_cache_miss": 0.15          # Обычные входные токены
-"price_prompt_cache_hit": 0.003          # Прочитанные из кэша
-"price_prompt_cache_write": 0.15         # Консервативная fallback-оценка записи
-"price_completion": 0.60                 # Выходные токены
+"price_prompt_cache_miss": 1.50          # Обычные входные токены
+"price_prompt_cache_hit": 0.075          # Прочитанные из кэша
+"price_prompt_cache_write": 0.0833       # Консервативная fallback-оценка записи
+"price_completion": 7.50                 # Выходные токены

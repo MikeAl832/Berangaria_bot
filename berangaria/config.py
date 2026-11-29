@@ -159,11 +159,11 @@ MAX_CONTEXT_TOKENS = config_yaml.get("max_context_tokens", 32000)
 MAX_REPLY_TOKENS = config_yaml.get("max_reply_tokens", 4096)
 GENERATION_PARAMS = config_yaml.get(
     "generation_params",
-    {"temperature": 1.0, "thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+    {"temperature": 1.0, "reasoning": {"effort": "low"}},
 )
 SUMMARY_GENERATION_PARAMS = config_yaml.get(
     "summary_generation_params",
-    {"temperature": 0.3, "thinking": {"type": "enabled"}},
+    {"temperature": 0.3, "reasoning": {"effort": "medium"}},
 )
 _raw_openrouter_provider = config_yaml.get("openrouter_provider")
 OPENROUTER_PROVIDER: dict[str, object] | None = (
