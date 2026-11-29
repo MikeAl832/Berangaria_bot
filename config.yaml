@@ -53,12 +53,12 @@
 "memory_verifier_provider": "gemini_decision"  # "gemini_decision" | "deepseek"
 "memory_intake_gate_enabled": true       # Отсеивать бытовой шум через gemini-decision-1 до extractor'а
 "memory_intake_threshold": 0.45          # Порог вероятности для запуска DeepSeek extractor'а
-"memory_verify_threshold": 0.72          # Порог вероятности по критериям качества памяти
+"memory_verify_threshold": 0.65          # Порог вероятности по критериям качества памяти
 "memory_verify_privacy_threshold": 0.80  # Порог вероятности безопасности (нет секретов/документов/медицины)
 "memory_verify_key_threshold": 0.65      # Порог уверенности переиспользования существующего fact_key
 "memory_retrieval_rerank_enabled": true  # Семантический отбор релевантных фактов через gemini-decision-1
 "memory_retrieval_threshold": 0.60       # Минимальная релевантность факта к текущему диалогу
-"memory_retrieval_timeout_seconds": 2.0  # Таймаут retrieval-реренка в чат-ходе (фоллбэк в локальный фильтр)
+"memory_retrieval_timeout_seconds": 4.0  # Таймаут retrieval-реренка в чат-ходе (фоллбэк в локальный фильтр)
 "memory_retrieval_direct_limit": 24      # До скольких фактов в чате оцениваем напрямую из SQLite без Mem0
 "memory_context_prev_messages": 2        # Сколько предыдущих реплик сохранять как read-only контекст для extractor'а
 "embedding_model": "gemini-embedding-2"  # Gemini API embedding (бесплатно, multilingual)
@@ -126,7 +126,7 @@
 "random_reply_presence_seconds": 600     # Сколько затухает повышенный шанс после ответа на пинг
 "random_reply_presence_multiplier": 2.0  # Начальный множитель, пока Бер «в чате»
 "random_reply_decision_mode": "modulate" # "off" | "shadow" | "gate" | "modulate"
-"random_reply_decision_timeout_seconds": 1.2 # Таймаут оценки уместности в группе (фоллбэк в формулу)
+"random_reply_decision_timeout_seconds": 3.5 # Таймаут оценки уместности в группе (фоллбэк в формулу)
 "random_reply_decision_context_messages": 6  # Сколько последних сообщений передавать в Decisions для оценки момента
 "random_reply_decision_max_chars": 1600      # Потолок размера контекста для ambient-оценки (экономия TPM)
 "random_reply_decision_stay_out_threshold": 0.68 # Порог вето, когда люди общаются 1-на-1 или обсуждают личное/координацию
