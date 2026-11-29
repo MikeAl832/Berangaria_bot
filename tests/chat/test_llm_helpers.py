@@ -717,7 +717,7 @@ def test_successful_summary_returns_new_list_and_pins_meta(monkeypatch):
     assert captured["payload"]["reasoning"] == {"effort": "medium"}
     assert captured["payload"]["temperature"] == 0.3
     assert captured["payload"]["max_tokens"] == 8192
-    assert "provider" not in captured["payload"]
+    assert captured["payload"]["provider"] == bot_config.OPENROUTER_PROVIDER
     assert captured["payload"]["session_id"] == captured["headers"]["x-session-id"]
     assert captured["timeout"] == 120.0
 
@@ -874,17 +874,21 @@ def test_usage_reads_deepseek_prompt_cache_hit_tokens(caplog):
 
 
 def test_shipped_chat_model_is_gemini_4_hydrogen_low():
-    """Lock the shipped OpenRouter Gemini 4 Hydrogen default model, prices, and sampling."""
+    """Lock the shipped OpenRouter Gemini 4 Hydrogen Flex default model, prices, and sampling."""
     assert bot_config.CHAT_PROVIDER == "openrouter"
     assert MODEL == "google/gemini-4-hydrogen"
     assert CHAT_API_URL == "https://openrouter.ai/api/v1/chat/completions"
+    assert bot_config.OPENROUTER_PROVIDER == {
+        "only": ["google-ai-studio/flex"],
+        "allow_fallbacks": False,
+    }
     assert GENERATION_PARAMS.get("temperature") == 1.0
     assert GENERATION_PARAMS.get("reasoning") == {"effort": "low"}
     assert bot_config.SUMMARY_GENERATION_PARAMS.get("reasoning") == {"effort": "medium"}
-    assert llm_client.PRICE_PROMPT_CACHE_MISS == 1.50
-    assert llm_client.PRICE_PROMPT_CACHE_HIT == 0.075
-    assert llm_client.PRICE_PROMPT_CACHE_WRITE == 0.0833
-    assert llm_client.PRICE_COMPLETION == 7.50
+    assert llm_client.PRICE_PROMPT_CACHE_MISS == 0.75
+    assert llm_client.PRICE_PROMPT_CACHE_HIT == 0.0375
+    assert llm_client.PRICE_PROMPT_CACHE_WRITE == 0.0417
+    assert llm_client.PRICE_COMPLETION == 3.75
 
 
 def test_chat_session_id_is_stable_opaque_and_scope_specific():

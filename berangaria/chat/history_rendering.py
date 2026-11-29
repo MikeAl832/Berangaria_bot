@@ -97,6 +97,9 @@ def _render_history_event(message: dict) -> dict | None:
 
 def _resolve_native_image_parts(message: dict) -> list[dict]:
     """Build OpenAI-compatible image_url blocks from cached image references."""
+    if message.get("provider_sent") is True and message.get("provider_native_images") is not True:
+        # Never retroactively attach images to turns already sent without them.
+        return []
     refs = message.get("media_images")
     if not isinstance(refs, list) or not refs:
         return []

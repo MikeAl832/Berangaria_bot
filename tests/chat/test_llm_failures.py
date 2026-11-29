@@ -384,7 +384,7 @@ def test_streaming_preview_finishes_with_persisted_delivery(monkeypatch, tmp_pat
     assert history[-1]["provider_sent"] is False
     assert payloads[0]["session_id"]
     assert payloads[0]["session_id"] == captured_headers[0]["x-session-id"]
-    assert "provider" not in payloads[0]
+    assert payloads[0]["provider"] == llm_client.OPENROUTER_PROVIDER
 
     state.histories.clear()
     state.load_all_histories()
@@ -486,6 +486,49 @@ def test_unexpected_openrouter_provider_alerts_owner_when_pinned(monkeypatch, tm
     assert "provider=Other" in alerts[0]["message"]
     assert "deepseek" in alerts[0]["message"]
     assert "generation=gen-wrong-provider-1" in alerts[0]["message"]
+
+
+def test_openrouter_provider_pin_matches_variant_tag_and_display_name(monkeypatch, tmp_path):
+    response = _Response(200, {
+        "id": "gen-flex-ok-1",
+        "provider": "Google AI Studio",
+        "model": "google/gemini-4-hydrogen",
+        "choices": [{"finish_reason": "stop", "message": {"content": "ответ"}}],
+        "usage": {},
+    })
+    alerts = []
+
+    async def fake_notify_owner(bot, *, category, message, error=None):
+        alerts.append({"category": category, "message": message, "error": error})
+        return True
+
+    monkeypatch.setattr(llm_client, "CHAT_PROVIDER", "openrouter")
+    monkeypatch.setattr(
+        llm_client,
+        "OPENROUTER_PROVIDER",
+        {"only": ["google-ai-studio/flex"], "allow_fallbacks": False},
+    )
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", _client_returning(response))
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(llm_client.alerts, "notify_owner", fake_notify_owner)
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "state.db"))
+    state.init_db()
+    key = "private_1"
+    history = [{
+        "role": "user",
+        "content": "[Message: привет]",
+        "sid": 1,
+        "mid": 10,
+    }]
+    state.histories[key] = history
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert alerts == []
 
 
 def test_telegram_cleanup_does_not_change_provider_history(monkeypatch, tmp_path):

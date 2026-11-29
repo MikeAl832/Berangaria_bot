@@ -323,3 +323,48 @@ def test_native_chat_vision_skips_gemini_and_renders_image_urls(monkeypatch):
     # Explicit image_window remains supported when passed directly.
     windowed = render_history_for_api(history, native_images=True, image_window=1)
     assert isinstance(windowed[0]["content"], str)
+
+
+def test_render_history_does_not_retro_inject_images_into_sent_messages():
+    from berangaria.chat.history_rendering import render_history_for_api
+
+    state.media_image_cache.clear()
+    try:
+        # Message already sent to provider when cache was cold (e.g. after restart).
+        sent_without_img = {
+            "role": "user",
+            "content": "[User: Tester] [Message: (сообщение без текста)] [Image description: стикер 🌟]",
+            "sid": 1,
+            "provider_sent": True,
+            "provider_native_images": False,
+            "media_images": [{"id": "sticker-1", "mime": "image/webp"}],
+        }
+        legacy_sent_without_flag = {
+            "role": "user",
+            "content": "[User: Tester] [Message: (сообщение без текста)] [Image description: стикер 🤪]",
+            "sid": 2,
+            "provider_sent": True,
+            "media_images": [{"id": "sticker-2", "mime": "image/webp"}],
+        }
+        fresh_with_img = {
+            "role": "user",
+            "content": "[User: Tester] [Message: (сообщение без текста)] [Image description: стикер 🌟]",
+            "sid": 3,
+            "provider_sent": False,
+            "media_images": [{"id": "sticker-1", "mime": "image/webp"}],
+        }
+
+        # Later in the session, the same stickers arrive and repopulate the RAM cache.
+        state.cache_media_image("sticker-1", "AAAA", "image/webp")
+        state.cache_media_image("sticker-2", "BBBB", "image/webp")
+
+        rendered = render_history_for_api(
+            [sent_without_img, legacy_sent_without_flag, fresh_with_img],
+            native_images=True,
+        )
+        assert isinstance(rendered[0]["content"], str)
+        assert isinstance(rendered[1]["content"], str)
+        assert isinstance(rendered[2]["content"], list)
+        assert rendered[2]["content"][1]["type"] == "image_url"
+    finally:
+        state.media_image_cache.clear()

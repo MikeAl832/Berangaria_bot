@@ -133,6 +133,25 @@ def _safe_error_value(value, *, max_chars=160):
     return text[:max_chars]
 
 
+def _normalize_provider_pin(value: object) -> str:
+    """Normalize OpenRouter provider slug/display name (stripping optional /tier)."""
+    base = str(value or "").strip().lower().split("/", 1)[0]
+    return base.replace("-", "").replace("_", "").replace(" ", "")
+
+
+def _provider_matches_pin(provider_name: str, pinned_only: list[object]) -> bool:
+    raw_lower = provider_name.strip().lower()
+    norm_actual = _normalize_provider_pin(provider_name)
+    for item in pinned_only:
+        item_lower = str(item or "").strip().lower()
+        if raw_lower == item_lower:
+            return True
+        norm_item = _normalize_provider_pin(item)
+        if norm_actual and norm_actual == norm_item:
+            return True
+    return False
+
+
 def _provider_error_summary(response):
     """Extract stable OpenRouter error fields from HTTP or in-band responses."""
     try:
@@ -387,12 +406,31 @@ async def _mark_history_sent_to_provider(history: list, *, key: str) -> None:
         ]
         if not pending:
             return
+        native_enabled = bool(VISION_MODE and IMAGE_VISION_PROVIDER == "chat")
+        previous_native_flags: list[tuple[dict, bool, bool]] = []
         for message in pending:
             message["provider_sent"] = True
+            refs = message.get("media_images")
+            if isinstance(refs, list) and refs:
+                had_flag = "provider_native_images" in message
+                prev_flag = bool(message.get("provider_native_images"))
+                previous_native_flags.append((message, had_flag, prev_flag))
+                resolved = native_enabled and any(
+                    isinstance(ref, dict)
+                    and isinstance(ref.get("id"), str)
+                    and state.get_cached_media_image(ref["id"]) is not None
+                    for ref in refs
+                )
+                message["provider_native_images"] = bool(resolved)
         histories[key] = history
         if not save_history(key):
             for message in pending:
                 message["provider_sent"] = False
+            for message, had_flag, prev_flag in previous_native_flags:
+                if had_flag:
+                    message["provider_native_images"] = prev_flag
+                else:
+                    message.pop("provider_native_images", None)
             raise RuntimeError(
                 "не удалось сохранить границу отправки истории провайдеру"
             )
@@ -912,13 +950,12 @@ async def _run_llm_turn(
                     else None
                 )
                 if isinstance(pinned_only, list) and pinned_only:
-                    allowed_lower = {str(p).strip().lower() for p in pinned_only}
                     if raw_provider is None:
                         logger.warning(
                             "OpenRouter не вернул provider; ожидался %s",
                             pinned_only,
                         )
-                    elif provider_name.strip().lower() not in allowed_lower:
+                    elif not _provider_matches_pin(provider_name, pinned_only):
                         generation_id = str(data.get("id") or "unknown")
                         logger.error(
                             "OpenRouter нарушил pin провайдера: expected=%s actual=%s generation=%s",

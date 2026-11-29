@@ -23,7 +23,9 @@
     "effort": "medium"
 
 # Опциональные правила маршрутизации провайдера (используются только при chat_provider: "openrouter").
-"openrouter_provider": null
+"openrouter_provider":
+  "only": ["google-ai-studio/flex"]
+  "allow_fallbacks": false
 
 "streaming_enabled": true                 # Потоковые ответы чат-модели и Telegram preview
 "stream_update_interval_seconds": 0.8     # Не чаще одного обновления preview за этот интервал
@@ -151,10 +153,10 @@
 # ========================================
 # 💰 ЦЕНЫ основной чат-модели (за 1M токенов)
 # ========================================
-# google/gemini-4-hydrogen (OpenRouter):
-# вход $1.50 / кэш-чтение $0.075 / кэш-запись $0.0833 / выход $7.50.
+# google/gemini-4-hydrogen (OpenRouter, google-ai-studio/flex):
+# вход $0.75 / кэш-чтение $0.0375 / кэш-запись $0.0417 / выход $3.75.
 # Если провайдер (напр. OpenRouter) вернул usage.cost, он имеет приоритет над оценкой.
-"price_prompt_cache_miss": 1.50          # Обычные входные токены
-"price_prompt_cache_hit": 0.075          # Прочитанные из кэша
-"price_prompt_cache_write": 0.0833       # Консервативная fallback-оценка записи
-"price_completion": 7.50                 # Выходные токены
+"price_prompt_cache_miss": 0.75          # Обычные входные токены
+"price_prompt_cache_hit": 0.0375         # Прочитанные из кэша
+"price_prompt_cache_write": 0.0417       # Консервативная fallback-оценка записи
+"price_completion": 3.75                 # Выходные токены

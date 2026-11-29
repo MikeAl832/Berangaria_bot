@@ -163,7 +163,7 @@ def cache_media_description(file_unique_id: str, description: str) -> None:
 
 # LRU-кэш сырых изображений (base64 + mime) для нативного vision чат-модели.
 # Позволяет не хранить тяжёлый base64 в SQLite histories и не мутировать префикс до суммаризации.
-MEDIA_IMAGE_CACHE_MAX = 200
+MEDIA_IMAGE_CACHE_MAX = 500
 media_image_cache: "OrderedDict[str, tuple[str, str]]" = OrderedDict()
 
 
