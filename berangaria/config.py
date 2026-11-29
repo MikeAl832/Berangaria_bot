@@ -322,6 +322,13 @@ MEMORY_CONTEXT_PREV_MESSAGES = max(
         6,
     ),
 )
+MEMORY_CONTEXT_MAX_AGE_SECONDS = max(
+    0,
+    min(
+        _int_setting("BOT_MEMORY_CONTEXT_MAX_AGE_SECONDS", "memory_context_max_age_seconds", 300),
+        86400,
+    ),
+)
 EMBEDDING_MODEL = config_yaml.get("embedding_model", "gemini-embedding-2")
 EMBEDDING_DIMS = config_yaml.get("embedding_dims", 768)
 MEMORY_SEARCH_LIMIT = config_yaml.get("memory_search_limit", 5)
@@ -520,9 +527,20 @@ RANDOM_REPLY_DECISION_CONTEXT_MESSAGES = max(
         _int_setting(
             "BOT_RANDOM_REPLY_DECISION_CONTEXT_MESSAGES",
             "random_reply_decision_context_messages",
-            6,
+            8,
         ),
         12,
+    ),
+)
+RANDOM_REPLY_DECISION_CONTEXT_MAX_AGE_SECONDS = max(
+    0,
+    min(
+        _int_setting(
+            "BOT_RANDOM_REPLY_DECISION_CONTEXT_MAX_AGE_SECONDS",
+            "random_reply_decision_context_max_age_seconds",
+            300,
+        ),
+        86400,
     ),
 )
 RANDOM_REPLY_DECISION_MAX_CHARS = max(

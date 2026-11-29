@@ -37,6 +37,54 @@ def test_build_ambient_context_strips_tags_and_detects_assistant_presence():
     assert "[Time:" not in text
 
 
+def test_build_ambient_context_drops_stale_messages_older_than_max_age():
+    history = [
+        {"role": "user", "author_name": "Аня", "created_at": 1000.0, "content": "[Message: старая шутка]"},
+        {"role": "assistant", "created_at": 1020.0, "content": "старый ответ бер"},
+        {"role": "user", "author_name": "Миша", "created_at": 1500.0, "content": "[Message: свежая реплика]"},
+        {"role": "user", "author_name": "Миша", "created_at": 1600.0, "content": "[Message: у меня 5070 ti]"},
+    ]
+
+    text, recent_assistant = build_ambient_context(
+        history,
+        max_messages=8,
+        max_chars=1600,
+        current_created_at=1600.0,
+        max_age_seconds=300.0,
+    )
+
+    assert recent_assistant is False
+    assert "старая шутка" not in text
+    assert "старый ответ бер" not in text
+    assert "[Миша]: свежая реплика" in text
+    assert "[Миша]: у меня 5070 ti" in text
+
+
+def test_memory_context_snippet_drops_stale_history_but_keeps_explicit_reply():
+    key = "group_-999"
+    state.histories[key] = [
+        {"role": "user", "author_name": "Миша", "created_at": 1000.0, "content": "[Message: старый тест]"},
+        {"role": "user", "author_name": "Аня", "created_at": 1500.0, "content": "[Message: какую карту взял?]"},
+    ]
+    try:
+        snippet = message_queue._build_memory_context_snippet(
+            key,
+            "-999_42",
+            "Олег",
+            "какой у тебя корпус?",
+            user_name="Миша",
+            max_messages=4,
+            current_created_at=1600.0,
+            max_age_seconds=300.0,
+        )
+    finally:
+        state.histories.pop(key, None)
+
+    assert "старый тест" not in snippet
+    assert "Аня: какую карту взял?" in snippet
+    assert "[Ответ на Олег]: какой у тебя корпус?" in snippet
+
+
 def test_compute_modulated_chance_handles_stay_out_hook_and_followup():
     stay_out, reason = compute_modulated_chance(
         base_chance=20.0,

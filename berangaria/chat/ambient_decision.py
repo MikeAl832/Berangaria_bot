@@ -11,6 +11,7 @@ from berangaria.chat.history_rendering import extract_plain_text
 from berangaria.config import (
     FULL_DEBUG_LOGS,
     RANDOM_REPLY_COOLDOWN,
+    RANDOM_REPLY_DECISION_CONTEXT_MAX_AGE_SECONDS,
     RANDOM_REPLY_DECISION_CONTEXT_MESSAGES,
     RANDOM_REPLY_DECISION_FOLLOWUP_THRESHOLD,
     RANDOM_REPLY_DECISION_MAX_CHARS,
@@ -60,6 +61,8 @@ def build_ambient_context(
     *,
     max_messages: int,
     max_chars: int,
+    current_created_at: float | None = None,
+    max_age_seconds: float | None = None,
 ) -> tuple[str, bool]:
     """Build a compact plain-text group tail and detect recent assistant presence."""
     chat_entries = [
@@ -67,6 +70,15 @@ def build_ambient_context(
         for entry in (history or [])
         if entry.get("role") in {"user", "assistant"}
     ]
+    if chat_entries and current_created_at is not None and max_age_seconds and max_age_seconds > 0:
+        fresh_preceding: list[dict] = []
+        for entry in chat_entries[:-1]:
+            entry_ts = entry.get("created_at")
+            if isinstance(entry_ts, (int, float)) and current_created_at - float(entry_ts) > max_age_seconds:
+                continue
+            fresh_preceding.append(entry)
+        chat_entries = [*fresh_preceding, chat_entries[-1]]
+
     recent_assistant_present = any(
         entry.get("role") == "assistant"
         for entry in chat_entries[:-1][-3:]
@@ -287,6 +299,8 @@ async def decide_ambient_reply(
         history_with_current,
         max_messages=RANDOM_REPLY_DECISION_CONTEXT_MESSAGES,
         max_chars=RANDOM_REPLY_DECISION_MAX_CHARS,
+        current_created_at=current_created_at,
+        max_age_seconds=RANDOM_REPLY_DECISION_CONTEXT_MAX_AGE_SECONDS,
     )
 
     if effective_mode == "gate":

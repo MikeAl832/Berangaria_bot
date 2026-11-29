@@ -14,6 +14,7 @@ from berangaria.analytics import store as analytics_store
 from berangaria.chat.history_rendering import extract_plain_text
 from berangaria.chat.turn_outcome import TurnOutcome
 from berangaria.config import (
+    MEMORY_CONTEXT_MAX_AGE_SECONDS,
     MEMORY_CONTEXT_PREV_MESSAGES,
     RANDOM_REPLY_COOLDOWN,
     RANDOM_REPLY_DECISION_MODE,
@@ -76,6 +77,8 @@ def _build_memory_context_snippet(
     *,
     user_name: str,
     max_messages: int,
+    current_created_at: float | None = None,
+    max_age_seconds: float | None = None,
 ) -> str:
     """Build a short read-only context snippet for interpreting short user replies."""
     lines: list[str] = []
@@ -88,6 +91,14 @@ def _build_memory_context_snippet(
             role = entry.get("role")
             if role not in {"user", "assistant"}:
                 continue
+            if (
+                current_created_at is not None
+                and max_age_seconds
+                and max_age_seconds > 0
+            ):
+                entry_ts = entry.get("created_at")
+                if isinstance(entry_ts, (int, float)) and current_created_at - float(entry_ts) > max_age_seconds:
+                    continue
             if role == "user" and entry.get("author_kind") == "bot":
                 continue
             if role == "user":
@@ -435,6 +446,8 @@ async def queue_message(
             reply_to_text,
             user_name=user_name,
             max_messages=MEMORY_CONTEXT_PREV_MESSAGES,
+            current_created_at=msg_data["created_at"],
+            max_age_seconds=MEMORY_CONTEXT_MAX_AGE_SECONDS,
         )
         memory_source_id = runtime.enqueue_memory_source(
             scope=key,
