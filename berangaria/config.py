@@ -159,7 +159,7 @@ MAX_CONTEXT_TOKENS = config_yaml.get("max_context_tokens", 32000)
 MAX_REPLY_TOKENS = config_yaml.get("max_reply_tokens", 4096)
 GENERATION_PARAMS = config_yaml.get(
     "generation_params",
-    {"temperature": 1.0, "thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+    {"temperature": 1.0, "thinking": {"type": "enabled"}, "reasoning_effort": "high"},
 )
 SUMMARY_GENERATION_PARAMS = config_yaml.get(
     "summary_generation_params",
