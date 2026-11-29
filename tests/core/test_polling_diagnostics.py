@@ -138,3 +138,49 @@ def test_heartbeat_does_not_exit_on_quiet_night_when_polls_succeed(tmp_path, mon
         pass
 
     assert exits == []
+
+
+def test_get_updates_probe_backs_off_after_read_timeout_and_skips_shutdown(
+    monkeypatch, caplog
+):
+    import datetime as dt
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(pd.asyncio, "sleep", fake_sleep)
+
+    async def fake_get_updates(*args, **kwargs):
+        raise TimedOut("Timed out")
+
+    bot = SimpleNamespace(get_updates=fake_get_updates)
+    pd.mark_started(bot_id=77)
+    pd.install_get_updates_probe(bot)
+
+    with caplog.at_level(logging.WARNING):
+        try:
+            asyncio.run(bot.get_updates(timeout=10))
+        except TimedOut:
+            pass
+        try:
+            asyncio.run(bot.get_updates(timeout=dt.timedelta(seconds=0)))
+        except TimedOut:
+            pass
+
+    assert sleeps == [pd.TIMED_OUT_RETRY_BACKOFF_SECONDS]
+    assert pd.snapshot().last_error_type == "TimedOut"
+    assert sum("getUpdates TimedOut" in r.message for r in caplog.records) == 2
+
+
+def test_record_conflict_escalates_on_streak_and_resets_on_successful_poll():
+    assert pd.record_conflict(now=100.0) == (1, False)
+    assert pd.record_conflict(now=105.0) == (2, False)
+    # A successful poll clears transient self-conflict streak.
+    pd.mark_poll_completed()
+    assert pd.record_conflict(now=110.0) == (1, False)
+    # Old conflicts outside CONFLICT_WINDOW_SECONDS expire.
+    assert pd.record_conflict(now=200.0) == (1, False)
+    assert pd.record_conflict(now=205.0) == (2, False)
+    assert pd.record_conflict(now=210.0) == (3, True)

@@ -1103,11 +1103,25 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Conflict means another process is calling getUpdates with this bot token
-    # (overlapping deploy, stale container, or a forgotten copy). PTB can sit
-    # wedged while background tasks still look "alive". Exit so Docker's
-    # restart:always brings up a clean poller.
+    # A single Conflict can be a self-inflicted transient race right after a
+    # proxy/upstream ReadTimeout. Escalate to owner DM + os._exit(1) only when
+    # Conflicts repeat consecutively within the window without a successful
+    # poll in between (a real second poller or a wedged duplicate session).
     if isinstance(err, Conflict):
+        count, should_escalate = polling_diagnostics.record_conflict()
+        if not should_escalate:
+            logger.warning(
+                "Одиночный Telegram Conflict (%s/%s за %.0fс, вероятно "
+                "самоконфликт после ReadTimeout/переподключения; даём polling "
+                "восстановиться): %s | %s | polling=%s",
+                count,
+                polling_diagnostics.CONFLICT_ESCALATION_THRESHOLD,
+                polling_diagnostics.CONFLICT_WINDOW_SECONDS,
+                err,
+                polling_diagnostics.format_context(err),
+                polling_path,
+            )
+            return
         await _exit_on_getupdates_conflict(
             context.bot, err, polling_path=polling_path
         )

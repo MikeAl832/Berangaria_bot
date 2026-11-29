@@ -113,9 +113,9 @@ def test_build_application_raises_media_http_timeouts():
     request = app.bot.request
     timeout = request._client.timeout
 
-    assert request.read_timeout == 30.0
-    assert timeout.read == 30.0
-    assert timeout.write == 30.0
+    assert request.read_timeout == 60.0
+    assert timeout.read == 60.0
+    assert timeout.write == 60.0
     assert timeout.connect == 10.0
     assert timeout.pool == 5.0
     assert request._media_write_timeout == 120.0
@@ -128,9 +128,9 @@ def test_get_updates_http_client_uses_the_same_timeout_budget():
     get_updates_request = app.bot._request[0]
     timeout = get_updates_request._client.timeout
 
-    assert get_updates_request.read_timeout == 30.0
-    assert timeout.read == 30.0
-    assert timeout.write == 30.0
+    assert get_updates_request.read_timeout == 60.0
+    assert timeout.read == 60.0
+    assert timeout.write == 60.0
     assert timeout.connect == 10.0
     assert timeout.pool == 5.0
     assert get_updates_request._client_kwargs["limits"].max_connections == 2

@@ -23,6 +23,14 @@ STALE_POLL_SECONDS = 15 * 60
 # Docker restart:always can recover a wedged poller. Quiet nights still return
 # empty getUpdates every ~10s, so this only fires on an actual polling stall.
 STALE_POLL_EXIT_SECONDS = 30 * 60
+# Pause briefly after a long-poll TimedOut before PTB's 0s immediate retry so
+# an in-flight/stalled upstream getUpdates finishes tearing down instead of
+# colliding with the retry and triggering a self-inflicted HTTP 409 Conflict.
+TIMED_OUT_RETRY_BACKOFF_SECONDS = 4.0
+# Escalate Conflict to owner alert + os._exit(1) only when it repeats without
+# an intervening successful poll (a real second instance, not a one-off blip).
+CONFLICT_ESCALATION_THRESHOLD = 3
+CONFLICT_WINDOW_SECONDS = 60.0
 _POOL_TIMEOUT_WARN_INTERVAL_SECONDS = 60.0
 _POLL_PROBE_MARKER = "_berangaria_poll_probe"
 
@@ -79,6 +87,7 @@ _last_error_type: str | None = None
 _updates_seen: int = 0
 _polls_seen: int = 0
 _last_pool_timeout_warn_at: float = 0.0
+_conflict_timestamps: list[float] = []
 
 
 def reset_for_tests() -> None:
@@ -95,6 +104,7 @@ def reset_for_tests() -> None:
     _updates_seen = 0
     _polls_seen = 0
     _last_pool_timeout_warn_at = 0.0
+    _conflict_timestamps.clear()
 
 
 def touch_loop_beat() -> None:
@@ -135,6 +145,21 @@ def mark_poll_completed() -> None:
     global _last_poll_at, _polls_seen
     _last_poll_at = time.time()
     _polls_seen += 1
+    _conflict_timestamps.clear()
+
+
+def record_conflict(*, now: float | None = None) -> tuple[int, bool]:
+    """Track consecutive getUpdates Conflicts within ``CONFLICT_WINDOW_SECONDS``.
+
+    Returns ``(count_in_window, should_escalate)``. A successful poll clears
+    the streak via ``mark_poll_completed()``.
+    """
+    clock = time.time() if now is None else now
+    cutoff = clock - CONFLICT_WINDOW_SECONDS
+    _conflict_timestamps[:] = [ts for ts in _conflict_timestamps if ts >= cutoff]
+    _conflict_timestamps.append(clock)
+    count = len(_conflict_timestamps)
+    return count, count >= CONFLICT_ESCALATION_THRESHOLD
 
 
 def mark_error(error: BaseException | None) -> None:
@@ -148,13 +173,34 @@ def _is_pool_timeout_error(exc: BaseException) -> bool:
     return "pool timeout" in str(exc).lower()
 
 
-def install_get_updates_probe(bot) -> None:
-    """Wrap ``bot.get_updates`` to track poll liveness and surface PoolTimeout.
+def _is_timed_out_error(exc: BaseException) -> bool:
+    from telegram.error import TimedOut
 
-    PTB's ``network_retry_loop`` silently swallows ``TimedOut`` (including
-    ``httpx.PoolTimeout``) at DEBUG level without invoking ``error_handler``.
-    This probe records every completed ``getUpdates`` call and logs throttled
-    warnings whenever ``PoolTimeout`` occurs.
+    return isinstance(exc, TimedOut)
+
+
+def _is_zero_timeout_poll(kwargs: dict) -> bool:
+    """True for PTB's graceful-shutdown ``get_updates(timeout=0)`` call."""
+    timeout = kwargs.get("timeout")
+    if timeout is None:
+        return False
+    if hasattr(timeout, "total_seconds"):
+        return timeout.total_seconds() <= 0
+    try:
+        return float(timeout) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def install_get_updates_probe(bot) -> None:
+    """Wrap ``bot.get_updates`` to track poll liveness and soften TimedOut retries.
+
+    PTB's ``network_retry_loop`` silently swallows ``TimedOut`` (both
+    ``ReadTimeout`` and ``PoolTimeout``) at DEBUG level and retries with
+    ``cur_interval=0`` (immediate retry), which can collide with a still-dying
+    upstream long-poll and trigger a self-inflicted HTTP 409 Conflict. This
+    probe records completed polls, logs ``TimedOut`` warnings, and sleeps
+    briefly after a long-poll read timeout before PTB retries.
     """
     orig = getattr(bot, "get_updates", None)
     if orig is None or getattr(orig, _POLL_PROBE_MARKER, False):
@@ -176,6 +222,21 @@ def install_get_updates_probe(bot) -> None:
                         exc,
                         format_context(exc),
                     )
+            elif _is_timed_out_error(exc):
+                mark_error(exc)
+                backoff = (
+                    0.0
+                    if _is_zero_timeout_poll(kwargs)
+                    else TIMED_OUT_RETRY_BACKOFF_SECONDS
+                )
+                logger.warning(
+                    "📡 getUpdates TimedOut (пауза %.1fс перед повтором): %s | %s",
+                    backoff,
+                    exc,
+                    format_context(exc),
+                )
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
             raise
         mark_poll_completed()
         return updates

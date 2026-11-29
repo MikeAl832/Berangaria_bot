@@ -86,7 +86,33 @@ def _patch_conflict_exit(monkeypatch, exits, *, raise_system_exit=True):
     monkeypatch.setattr(handlers.os, "_exit", fake_exit)
 
 
-def test_conflict_notifies_and_exits(monkeypatch, caplog):
+def test_single_transient_conflict_warns_without_alert_or_exit(monkeypatch, caplog):
+    polling_diagnostics.reset_for_tests()
+    polling_diagnostics.mark_started(bot_id=8516262902)
+    alerts = []
+    exits = []
+
+    async def fake_notify_owner(bot, *, category, message, error=None, **kwargs):
+        alerts.append(category)
+
+    monkeypatch.setattr(handlers.alerts, "notify_owner", fake_notify_owner)
+    _patch_conflict_exit(monkeypatch, exits)
+
+    context = SimpleNamespace(
+        bot=object(),
+        error=Conflict("terminated by other getUpdates request"),
+    )
+    with caplog.at_level("WARNING"):
+        asyncio.run(handlers.error_handler(None, context))
+        asyncio.run(handlers.error_handler(None, context))
+
+    assert alerts == []
+    assert exits == []
+    assert "Одиночный Telegram Conflict (1/3" in caplog.text
+    assert "Одиночный Telegram Conflict (2/3" in caplog.text
+
+
+def test_conflict_notifies_and_exits_after_consecutive_threshold(monkeypatch, caplog):
     polling_diagnostics.reset_for_tests()
     polling_diagnostics.mark_started(bot_id=8516262902)
     alerts = []
@@ -108,6 +134,8 @@ def test_conflict_notifies_and_exits(monkeypatch, caplog):
     )
     update = None
     with caplog.at_level("CRITICAL"):
+        for _ in range(polling_diagnostics.CONFLICT_ESCALATION_THRESHOLD - 1):
+            asyncio.run(handlers.error_handler(update, context))
         try:
             asyncio.run(handlers.error_handler(update, context))
         except SystemExit as exc:
@@ -146,7 +174,8 @@ def test_double_conflict_within_cooldown_sends_one_owner_alert(monkeypatch):
         bot=bot,
         error=Conflict("terminated by other getUpdates request"),
     )
-    asyncio.run(handlers.error_handler(None, context))
+    for _ in range(polling_diagnostics.CONFLICT_ESCALATION_THRESHOLD):
+        asyncio.run(handlers.error_handler(None, context))
     clock[0] += 4
     asyncio.run(handlers.error_handler(None, context))
 
@@ -185,6 +214,8 @@ def test_conflict_exits_even_if_handler_task_is_cancelled(monkeypatch):
     )
 
     async def run():
+        for _ in range(polling_diagnostics.CONFLICT_ESCALATION_THRESHOLD - 1):
+            await handlers.error_handler(None, context)
         task = asyncio.create_task(handlers.error_handler(None, context))
         await started.wait()
         task.cancel()

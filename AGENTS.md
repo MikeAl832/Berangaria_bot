@@ -91,7 +91,7 @@ Bandit may report intentional low-severity best-effort exception handling and no
 - Streaming previews may expose only final-answer `delta.content`. Never send `reasoning_content`, tool names, tool arguments, or raw SSE events to Telegram.
 - Persist structured `reasoning_details` (or `reasoning_content` / `reasoning`) only after confirmed final delivery and echo it unmodified on later chat turns. Keep opaque provider reasoning out of Telegram previews, memory extraction, and summaries.
 - Private chats use `send_message_draft`. Group turns must not create persistent streaming previews: groups receive one final response only.
-- `telegram.error.Conflict` on `getUpdates` is fatal: log CRITICAL (and flush), notify the owner with a stable fingerprint, then `os._exit(1)` in `finally` so Docker `restart: always` recovers. Keep `get_updates_read_timeout` aligned with outgoing Bot API `read_timeout`.
+- Repeated `telegram.error.Conflict` on `getUpdates` (3+ consecutive within 60s without a successful poll) is fatal: log CRITICAL (and flush), notify the owner with a stable fingerprint, then `os._exit(1)` in `finally` so Docker/supervisor recovers; isolated transient Conflicts warn without restarting. Keep `get_updates_read_timeout` aligned with outgoing Bot API `read_timeout`.
 
 ## Persistence and memory rules
 
