@@ -6,6 +6,7 @@ import logging
 import random
 import sqlite3
 import ssl
+from contextlib import asynccontextmanager
 
 import httpx
 from telegram import Update
@@ -87,7 +88,7 @@ from berangaria.config import (
     apply_chat_gateway,
     chat_api_headers,
 )
-from berangaria.core import alerts, state
+from berangaria.core import alerts, http_pool, state
 from berangaria.core.decisions import DecisionError
 from berangaria.core.state import (
     api_call_count,
@@ -107,6 +108,50 @@ from berangaria.tools.dispatch import (
 from berangaria.tools.schemas import TOOLS
 
 logger = logging.getLogger(__name__)
+
+_CHAT_HTTP_TIMEOUT = httpx.Timeout(
+    connect=10.0,
+    read=600.0,
+    write=30.0,
+    pool=10.0,
+)
+
+
+class _TimeoutScopedClient:
+    """Delegate requests to a shared pooled AsyncClient with per-request timeout.
+
+    Keeps the pooled client open across turns without mutating its shared
+    default timeout, while passing per-request ``timeout`` through
+    ``completion_transport`` (``post``) and ``streaming`` (``stream``).
+    """
+
+    def __init__(self, client: httpx.AsyncClient, timeout: httpx.Timeout) -> None:
+        self._client = client
+        self._timeout = timeout
+
+    async def post(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return await self._client.post(*args, **kwargs)
+
+    def stream(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.stream(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._client, name)
+
+
+@asynccontextmanager
+async def _chat_http_client():
+    """Return a pooled ``chat`` AsyncClient, or legacy per-turn client when patched."""
+    if http_pool.is_async_client_patched(httpx):
+        async with httpx.AsyncClient(timeout=600.0) as client:
+            yield client
+    else:
+        yield _TimeoutScopedClient(
+            http_pool.get_async_client("chat"),
+            _CHAT_HTTP_TIMEOUT,
+        )
 
 
 def _normalize_provider_pin(value: object) -> str:
@@ -477,7 +522,9 @@ _filter_approved_memory_results = memory_context.filter_approved_results
 
 async def summarize_history(history: list, *, key: str | None = None) -> list:
     session_id = _chat_session_id(key) if key else None
-    return await summarization.summarize_history(history, session_id=session_id)
+    return await summarization.summarize_history(
+        history, session_id=session_id, key=key
+    )
 
 
 async def _mark_history_sent_to_provider(history: list, *, key: str) -> None:
@@ -768,7 +815,15 @@ async def _run_llm_turn(
 
     # Мутируемое состояние хода (статусная плашка, реакции, стикеры, pending_reply) —
     # см. tool_handlers.ToolTurn. Живёт весь retry-цикл.
-    turn = ToolTurn(chat_actions=chat_actions)
+    is_group = getattr(getattr(update, "effective_chat", None), "type", None) in (
+        "group",
+        "supergroup",
+    )
+    turn = ToolTurn(
+        chat_actions=chat_actions,
+        mentioned=mentioned,
+        is_group=is_group,
+    )
 
     async def _request_completion(client, payload, headers):
         stream_fn = stream_chat_completion
@@ -929,17 +984,18 @@ async def _run_llm_turn(
     # possibly cached prefix mutable again.
     await _mark_history_sent_to_provider(history, key=key)
 
-    async with httpx.AsyncClient(timeout=600.0) as client:
+    async with _chat_http_client() as client:
         if FULL_DEBUG_LOGS:
             llm_diagnostics.log_request(payload_messages, enabled=True)
 
         api_failures = 0
         tool_rounds = 0
+        # Keep tool schemas static across all rounds of a turn to preserve KV prefix cache.
+        turn_tools = available_tools_for_turn(turn, TOOLS)
         while True:
             gen_params = dict(GENERATION_PARAMS)
 
             session_id = _chat_session_id(key)
-            turn_tools = available_tools_for_turn(turn, TOOLS)
             request_body = {
                 "model": MODEL,
                 "messages": payload_messages,
@@ -1323,7 +1379,11 @@ async def _run_llm_turn(
                                     if cleaned:
                                         outgoing.append(
                                             OutgoingMessage(
-                                                cleaned, item.reply_mid, item.reply_sid
+                                                cleaned,
+                                                item.reply_mid,
+                                                item.reply_sid,
+                                                quote=item.quote,
+                                                quote_position=item.quote_position,
                                             )
                                         )
                                 if outgoing:
@@ -1443,7 +1503,11 @@ async def _run_llm_turn(
                         )
                         _record_reply(
                             None,
-                            target_mid=update.message.message_id,
+                            target_mid=(
+                                turn.sticker_target_mid
+                                if turn.sticker_target_mid is not None
+                                else update.message.message_id
+                            ),
                             mode="sticker",
                         )
                         logger.info("🎨 [dim]Ход завершён стикером (без доп. текста)[/]")
@@ -1486,7 +1550,11 @@ async def _run_llm_turn(
                         if turn.sticker_sent:
                             _record_reply(
                                 None,
-                                target_mid=update.message.message_id,
+                                target_mid=(
+                                    turn.sticker_target_mid
+                                    if turn.sticker_target_mid is not None
+                                    else update.message.message_id
+                                ),
                                 mode="sticker",
                             )
                         await _delete_turn_status()

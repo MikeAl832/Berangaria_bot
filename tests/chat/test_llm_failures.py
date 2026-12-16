@@ -4,15 +4,16 @@ import json
 import logging
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from telegram.error import BadRequest, TimedOut
 
 from berangaria.analytics import store as analytics_store
-from berangaria.chat import llm_client
+from berangaria.chat import llm_client, summarization
 from berangaria.chat.chat_actions import CHAT_ACTION_REFRESH_SECONDS
 from berangaria.chat.streaming import StreamedCompletionResponse
 from berangaria.chat.turn_outcome import TurnOutcome
-from berangaria.core import state
+from berangaria.core import http_pool, state
 from berangaria.memory import store as memory_store
 
 
@@ -853,26 +854,54 @@ def test_search_round_keeps_temperature_when_reasoning_is_on(monkeypatch, tmp_pa
     assert provider_messages[1]["tool_call_id"] == "call_1"
     assert provider_messages[-1]["content"] == "ответ"
 
-def test_exhausted_read_url_is_removed_from_following_provider_round(monkeypatch, tmp_path):
+def test_exhausted_read_url_keeps_static_tools_and_refuses_overflow(monkeypatch, tmp_path):
     from berangaria.tools import dispatch as tool_handlers
 
+    calls = {"n": 0}
+
+    def fake_read_url(url):
+        calls["n"] += 1
+        return f"page {url}"
+
+    posts = []
+    responses = [
+        _tool_call_response("read_url", '{"url": "https://e.com/1"}'),
+        _tool_call_response("read_url", '{"url": "https://e.com/2"}'),
+        _Response(200, {
+            "choices": [{"finish_reason": "stop", "message": {"content": "ответ"}}],
+            "usage": {},
+        }),
+    ]
     monkeypatch.setattr(tool_handlers, "READ_URL_MAX_PER_TURN", 1)
     monkeypatch.setattr(tool_handlers, "WEB_TOOL_MAX_PER_TURN", 6)
-    monkeypatch.setattr(tool_handlers, "read_url", lambda url: "page")
+    monkeypatch.setattr(tool_handlers, "read_url", fake_read_url)
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses))
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "state.db"))
+    state.init_db()
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: ссылка]", "sid": 1, "mid": 10}]
+    state.histories.clear()
+    state.histories[key] = history
+    state.chat_tokens.pop(key, None)
 
-    posts, _ = _run_turn_with_tool(
-        monkeypatch, tmp_path, "read_url", '{"url": "https://e.com"}'
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert calls["n"] == 1
+    assert len(posts) == 3
+    assert posts[0]["tools"] == posts[1]["tools"] == posts[2]["tools"]
+    tool_names = {tool["function"]["name"] for tool in posts[1]["tools"]}
+    assert {"read_url", "web_search"} <= tool_names
+    refusal = next(
+        m["content"]
+        for m in posts[2]["messages"]
+        if m.get("role") == "tool" and "Не открывай новые ссылки" in m.get("content", "")
     )
-
-    first_names = {
-        tool["function"]["name"] for tool in posts[0]["tools"]
-    }
-    continuation_names = {
-        tool["function"]["name"] for tool in posts[1]["tools"]
-    }
-    assert "read_url" in first_names
-    assert "read_url" not in continuation_names
-    assert "web_search" in continuation_names
+    assert "Лимит чтения страниц" in refusal
 
 
 def test_exhausted_combined_web_budget_preserves_addressed_terminal_tools(monkeypatch, tmp_path):
@@ -914,11 +943,12 @@ def test_exhausted_combined_web_budget_preserves_addressed_terminal_tools(monkey
     assert outcome is TurnOutcome.DELIVERED
     assert len(posts) == 3
     assert all(post.get("tool_choice") != "none" for post in posts)
+    assert posts[0]["tools"] == posts[1]["tools"] == posts[2]["tools"]
     final_tool_names = {
         tool["function"]["name"] for tool in posts[2]["tools"]
     }
     initial_tool_names = {tool["function"]["name"] for tool in posts[0]["tools"]}
-    assert final_tool_names == initial_tool_names - {"web_search", "read_url"}
+    assert final_tool_names == initial_tool_names
     assert {"send_messages", "reply_to_message"} <= final_tool_names
     assert [message["text"] for message in bot.messages] == ["ответ"]
     assert bot.messages[0]["reply_to_message_id"] == 10
@@ -2183,6 +2213,149 @@ def test_sticker_then_reply_in_one_batch_refuses_reply_and_delivers_only_sticker
     assert "Стикер уже отправлен" in by_id["call_reply"]
 
 
+def test_group_mentioned_sticker_auto_replies_and_explicit_id_targets_end_to_end(
+    monkeypatch, isolated_db
+):
+    from berangaria.tools import dispatch as tool_handlers
+
+    class _StickerBot(_SuccessfulBot):
+        def __init__(self):
+            super().__init__()
+            self.stickers = []
+
+        async def send_sticker(self, **kwargs):
+            self.stickers.append(kwargs)
+
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [
+            {"file_id": "stk-1", "description": "ухмылка", "emotion": "ирония", "score": 0.9}
+        ],
+    )
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+
+    # 1) Group + mentioned + omitted id -> auto-replies to update.message.message_id
+    posts = []
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(posts, [_tool_call_response("send_sticker", '{"query": "ирония"}')]),
+    )
+    key = "group_sticker_auto"
+    history = [
+        {"role": "user", "content": "[Message: старое]", "sid": 1, "mid": 42},
+        {"role": "user", "content": "[Message: Бер, ну?]", "sid": 2, "mid": 10},
+    ]
+    state.histories[key] = history
+    update = _Update()
+    update.effective_chat.type = "supergroup"
+    bot = _StickerBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+    assert outcome is TurnOutcome.DELIVERED
+    assert bot.stickers[0]["reply_to_message_id"] == 10
+    assert bot.stickers[0]["allow_sending_without_reply"] is True
+    assert history[-1]["stickers"] == [{"desc": "ухмылка", "emotion": "ирония", "on_sid": 2}]
+
+    # 2) Explicit id=1 overrides default and targets earlier message mid=42
+    posts_explicit = []
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(
+            posts_explicit,
+            [_tool_call_response("send_sticker", '{"query": "ирония", "id": 1}')],
+        ),
+    )
+    key2 = "group_sticker_explicit"
+    history2 = [
+        {"role": "user", "content": "[Message: старое]", "sid": 1, "mid": 42},
+        {"role": "user", "content": "[Message: Бер, ну?]", "sid": 2, "mid": 10},
+    ]
+    state.histories[key2] = history2
+    bot2 = _StickerBot()
+
+    outcome2 = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot2), key2, history2, "Миша", 1, True,
+    ))
+    assert outcome2 is TurnOutcome.DELIVERED
+    assert bot2.stickers[0]["reply_to_message_id"] == 42
+    assert history2[-1]["stickers"] == [{"desc": "ухмылка", "emotion": "ирония", "on_sid": 1}]
+
+
+def test_structured_send_messages_preserves_per_bubble_quote_end_to_end(
+    monkeypatch, isolated_db
+):
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client, "_multi_message_delay_seconds", lambda *a, **kw: 0)
+    monkeypatch.setattr(memory_store, "memory", None)
+    key = "group_quoted_burst"
+    history = [
+        {
+            "role": "user",
+            "content": "[Message: 😀 важные слова здесь]",
+            "sid": 1,
+            "mid": 42,
+            "telegram_messages": [
+                {"mid": 41, "text": "😀 важные слова здесь"},
+                {"mid": 42, "text": "дописка"},
+            ],
+        },
+        {
+            "role": "user",
+            "content": "[Message: второй вопрос]",
+            "sid": 2,
+            "mid": 10,
+            "telegram_messages": [{"mid": 10, "text": "второй вопрос"}],
+        },
+    ]
+    state.histories[key] = history
+    batch = [
+        {"text": "Точно подмечено.", "reply_to": 1, "quote": "важные слова"},
+        {"text": "А тут без цитаты", "reply_to": 2},
+    ]
+    posts = []
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(
+            posts,
+            [
+                _tool_call_response(
+                    "send_messages", json.dumps({"messages": batch}, ensure_ascii=False)
+                )
+            ],
+        ),
+    )
+    update = _Update()
+    update.effective_chat.type = "supergroup"
+    bot = _AddressedBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert [m["text"] for m in bot.messages] == ["Точно подмечено", "А тут без цитаты"]
+    assert "reply_to_message_id" not in bot.messages[0]
+    rp = bot.messages[0]["reply_parameters"]
+    assert rp.message_id == 41
+    assert rp.quote == "важные слова"
+    assert rp.quote_position == 3
+    assert rp.allow_sending_without_reply is True
+    assert "reply_parameters" not in bot.messages[1]
+    assert bot.messages[1]["reply_to_message_id"] == 10
+    assert history[-1]["telegram_messages"] == [
+        {"text": "Точно подмечено", "mid": 701, "reply_mid": 41, "reply_sid": 1},
+        {"text": "А тут без цитаты", "mid": 702, "reply_mid": 10, "reply_sid": 2},
+    ]
+
+
 @pytest.mark.parametrize(
     ("mentioned", "expected_outcome"),
     [(False, TurnOutcome.SILENT), (True, TurnOutcome.FAILED)],
@@ -2432,3 +2605,170 @@ def test_plain_send_messages_and_auto_bubbles_persist_all_bubble_mids(
         {"text": "Авто первый бабл", "mid": 703, "reply_mid": 11, "reply_sid": 2},
         {"text": "Авто второй бабл", "mid": 704, "reply_mid": None, "reply_sid": None},
     ]
+
+
+def test_chat_turn_reuses_pooled_http_client_with_per_request_timeout(
+    monkeypatch, isolated_db
+):
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(llm_client, "STREAM_UPDATE_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(llm_client, "STREAM_PREVIEW_MIN_CHARS", 1)
+
+    async def _run():
+        await http_pool.close_all_async_clients()
+        try:
+            pooled = http_pool.get_async_client("chat")
+            recorded_timeouts: list[dict | None] = []
+            call_num = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal call_num
+                call_num += 1
+                recorded_timeouts.append(request.extensions.get("timeout"))
+                if call_num == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": "Первый ответ"},
+                            }],
+                            "usage": {},
+                        },
+                    )
+                sse_body = (
+                    'data: {"choices":[{"delta":{"role":"assistant","content":"Второй ответ"},'
+                    '"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode()
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=sse_body,
+                )
+
+            pooled._mounts.clear()
+            pooled._transport = httpx.MockTransport(handler)
+
+            key = "private_pool_reuse"
+            history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+            state.histories[key] = history
+            bot = _SuccessfulBot()
+
+            monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+            first = await llm_client.send_llm_request(
+                _Update(), _Context(bot), key, history, "Миша", 1, True,
+            )
+            assert first is TurnOutcome.DELIVERED
+            assert http_pool.get_async_client("chat") is pooled
+            assert pooled.is_closed is False
+
+            history.append({"role": "user", "content": "[Message: ещё]", "sid": 2, "mid": 11})
+            monkeypatch.setattr(llm_client, "STREAMING_ENABLED", True)
+            second_update = _Update()
+            second_update.message.message_id = 11
+            second = await llm_client.send_llm_request(
+                second_update, _Context(bot), key, history, "Миша", 1, True,
+            )
+            assert second is TurnOutcome.DELIVERED
+            assert http_pool.get_async_client("chat") is pooled
+            assert pooled.is_closed is False
+            assert pooled.timeout == http_pool.DEFAULT_TIMEOUT
+
+            assert len(recorded_timeouts) == 2
+            for timeout_ext in recorded_timeouts:
+                assert timeout_ext is not None
+                assert timeout_ext["connect"] == pytest.approx(10.0)
+                assert timeout_ext["read"] == pytest.approx(600.0)
+                assert timeout_ext["write"] == pytest.approx(30.0)
+                assert timeout_ext["pool"] == pytest.approx(10.0)
+            assert [m["text"] for m in bot.messages] == ["Первый ответ", "Второй ответ"]
+        finally:
+            await http_pool.close_all_async_clients()
+
+    asyncio.run(_run())
+
+
+def test_auto_summarization_forwards_key_and_records_summary_analytics(
+    monkeypatch, isolated_db
+):
+    captured_calls: list[dict] = []
+    real_summarize = summarization.summarize_history
+
+    async def spy_summarize(history, *, session_id=None, key=None):
+        captured_calls.append({"session_id": session_id, "key": key})
+        return await real_summarize(history, session_id=session_id, key=key)
+
+    dummy_request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+    summary_response = httpx.Response(200, request=dummy_request, json={
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Краткое резюме старого обсуждения"},
+        }],
+        "usage": {
+            "prompt_tokens": 1000,
+            "prompt_cache_hit_tokens": 200,
+            "completion_tokens": 100,
+            "total_tokens": 1100,
+        },
+    })
+    chat_response = httpx.Response(200, request=dummy_request, json={
+        "provider": "deepseek",
+        "model": "deepseek-flash",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Отвечаю после сжатия"},
+        }],
+        "usage": {
+            "prompt_tokens": 200,
+            "completion_tokens": 20,
+            "total_tokens": 220,
+        },
+    })
+
+    posts = []
+    monkeypatch.setattr(summarization, "summarize_history", spy_summarize)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 2)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        _sequenced_client(posts, [summary_response, chat_response]),
+    )
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client, "MAX_CONTEXT_TOKENS", 1000)
+    monkeypatch.setattr(memory_store, "memory", None)
+
+    key = "group_-555"
+    history = [
+        {"role": "user", "content": "[Message: старое 1]", "sid": 1, "mid": 1},
+        {"role": "assistant", "content": "ответ 1", "mid": 2},
+        {"role": "user", "content": "[Message: свежее 1]", "sid": 2, "mid": 3},
+        {"role": "user", "content": "[Message: свежее 2]", "sid": 3, "mid": 4},
+    ]
+    state.histories[key] = history
+    state.chat_tokens[key] = 900  # > 85% of 1000 triggers auto-summarization
+
+    update = _Update()
+    update.effective_chat.id = -555
+    update.effective_chat.type = "supergroup"
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["key"] == key
+    assert captured_calls[0]["session_id"] == llm_client._chat_session_id(key)
+
+    overview = analytics_store.get_overview("all", chat_id=-555)
+    assert overview["summary_calls"] == 1
+    assert overview["summary_cost_microusd"] > 0
+    top_chats = analytics_store.get_top_chats(period="all")
+    assert any(
+        row["chat_id"] == -555 and row["summary_calls"] == 1 and row["chat_calls"] == 1
+        for row in top_chats
+    )

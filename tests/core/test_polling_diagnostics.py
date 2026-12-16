@@ -243,3 +243,117 @@ def test_heartbeat_warns_when_zero_polls_completed_beyond_stale_threshold(
         r.levelno == logging.WARNING and "Polling stalled" in r.message
         for r in caplog.records
     )
+
+
+def test_heartbeat_stall_exit_notifies_owner_before_exit(tmp_path, monkeypatch):
+    stamp = tmp_path / "loop_heartbeat"
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", stamp)
+    pd.mark_started(bot_id=99)
+    pd.mark_poll_completed()
+    monkeypatch.setattr(
+        pd,
+        "_last_poll_at",
+        pd.snapshot().last_poll_at - (pd.STALE_POLL_EXIT_SECONDS + 45),
+    )
+
+    events = []
+    captured = {}
+
+    async def fake_notify_owner(bot, *, category, message, detail=None, **kwargs):
+        events.append("notify")
+        captured.update(
+            bot=bot,
+            category=category,
+            message=message,
+            detail=detail,
+        )
+        return True
+
+    def fake_exit(code):
+        events.append(("exit", code))
+
+    async def fake_sleep(_delay):
+        return None
+
+    fake_bot = object()
+    monkeypatch.setattr(pd.alerts, "notify_owner", fake_notify_owner)
+
+    asyncio.run(
+        pd.polling_heartbeat_loop(
+            sleep=fake_sleep,
+            exit_fn=fake_exit,
+            bot=fake_bot,
+        )
+    )
+
+    assert events == ["notify", ("exit", 1)]
+    assert captured["bot"] is fake_bot
+    assert captured["category"] == "Polling stall"
+    # Volatile fields must live in `detail`, never in `message` (stable cooldown fingerprint).
+    for volatile_key in ("uptime=", "since_poll=", "since_update=", "pid=", "host="):
+        assert volatile_key not in captured["message"]
+        assert volatile_key in captured["detail"]
+
+
+def test_heartbeat_stall_exit_still_exits_when_notify_owner_fails(
+    tmp_path, monkeypatch, caplog
+):
+    stamp = tmp_path / "loop_heartbeat"
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", stamp)
+    pd.mark_started(bot_id=99)
+    stamp.unlink()
+    monkeypatch.setattr(
+        pd,
+        "_started_at",
+        pd.snapshot().started_at - (pd.STALE_POLL_EXIT_SECONDS + 30),
+    )
+
+    async def failing_notify(*args, **kwargs):
+        raise RuntimeError("telegram unreachable")
+
+    exits = []
+
+    async def fake_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(pd.alerts, "notify_owner", failing_notify)
+
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(
+            pd.polling_heartbeat_loop(
+                sleep=fake_sleep,
+                exit_fn=exits.append,
+                bot=object(),
+            )
+        )
+
+    assert exits == [1]
+    assert not stamp.exists()
+    assert "Polling stall notify не удался" in caplog.text
+
+
+def test_heartbeat_stall_exit_skips_notify_when_bot_is_none(tmp_path, monkeypatch):
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", tmp_path / "loop_heartbeat")
+    pd.mark_started(bot_id=99)
+    monkeypatch.setattr(
+        pd,
+        "_started_at",
+        pd.snapshot().started_at - (pd.STALE_POLL_EXIT_SECONDS + 30),
+    )
+
+    called = []
+
+    async def spy_notify(*args, **kwargs):
+        called.append(True)
+        return True
+
+    exits = []
+
+    async def fake_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(pd.alerts, "notify_owner", spy_notify)
+    asyncio.run(pd.polling_heartbeat_loop(sleep=fake_sleep, exit_fn=exits.append))
+
+    assert called == []
+    assert exits == [1]

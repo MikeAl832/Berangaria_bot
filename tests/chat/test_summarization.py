@@ -330,3 +330,175 @@ def test_clear_preserves_counters_when_db_delete_fails(monkeypatch):
     assert state.chat_tokens[key] == 28_500
     assert state.api_call_count[key] == 14
     assert any("Не удалось очистить историю" in text for text in replies)
+
+
+def test_parse_history_key_extracts_chat_id_and_type():
+    from berangaria.chat import summarization
+
+    assert summarization._parse_history_key("private_42") == (42, "private")
+    assert summarization._parse_history_key("group_-1001234567890") == (
+        -1001234567890,
+        "group",
+    )
+    assert summarization._parse_history_key(None) == (0, "unknown")
+    assert summarization._parse_history_key("group_bad") == (0, "unknown")
+
+
+def test_summarize_history_records_deepseek_usage_and_cost(monkeypatch, isolated_db):
+    from berangaria.analytics import store as analytics_store
+    from berangaria.chat import summarization
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, json, headers):
+            return summarization.httpx.Response(
+                200,
+                json={
+                    "model": "deepseek-flash",
+                    "choices": [{"message": {"content": "Краткая сводка группы"}}],
+                    "usage": {
+                        "prompt_tokens": 10_000,
+                        "prompt_cache_hit_tokens": 8_000,
+                        "completion_tokens": 500,
+                        "total_tokens": 10_500,
+                    },
+                },
+                request=summarization.httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(summarization.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 2)
+    monkeypatch.setattr(summarization, "PRICE_PROMPT_CACHE_MISS", 1.0)
+    monkeypatch.setattr(summarization, "PRICE_PROMPT_CACHE_HIT", 0.1)
+    monkeypatch.setattr(summarization, "PRICE_PROMPT_CACHE_WRITE", 0.0)
+    monkeypatch.setattr(summarization, "PRICE_COMPLETION", 2.0)
+
+    history = _history(5)
+    result = asyncio.run(
+        summarization.summarize_history(history, key="group_-100555")
+    )
+
+    assert len(result) == 3
+    overview = analytics_store.get_overview("all", chat_id=-100555)
+    # Cost: 2000*1.0/1M + 8000*0.1/1M + 500*2.0/1M = 0.002 + 0.0008 + 0.001 = 0.0038
+    assert overview["requests"] == 1
+    assert overview["summary_calls"] == 1
+    assert overview["cached_tokens"] == 8_000
+    assert overview["total_tokens"] == 10_500
+    assert overview["summary_cost_microusd"] == 3800
+    assert overview["cost_microusd"] == 3800
+
+    top_chats = analytics_store.get_top_chats()
+    assert len(top_chats) == 1
+    assert top_chats[0]["chat_id"] == -100555
+    assert top_chats[0]["chat_type"] == "group"
+    assert top_chats[0]["summary_calls"] == 1
+    assert top_chats[0]["chat_calls"] == 0
+    assert top_chats[0]["cache_hit_rate"] == 0.8
+
+
+def test_summarize_history_records_openrouter_billed_cost_for_private_chat(
+    monkeypatch, isolated_db
+):
+    from berangaria.analytics import store as analytics_store
+    from berangaria.chat import summarization
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, json, headers):
+            return summarization.httpx.Response(
+                200,
+                json={
+                    "provider": "OpenRouter",
+                    "model": "deepseek/deepseek-flash",
+                    "choices": [{"message": {"content": "Личная сводка"}}],
+                    "usage": {
+                        "prompt_tokens": 4_000,
+                        "prompt_tokens_details": {
+                            "cached_tokens": 2_000,
+                            "cache_write_tokens": 500,
+                        },
+                        "completion_tokens": 400,
+                        "total_tokens": 4_400,
+                        "cost": "0.0025",
+                    },
+                },
+                request=summarization.httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(summarization.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 2)
+
+    result = asyncio.run(
+        summarization.summarize_history(_history(4), key="private_42")
+    )
+
+    assert len(result) == 3
+    overview = analytics_store.get_overview("all", chat_id=42)
+    assert overview["summary_calls"] == 1
+    assert overview["cached_tokens"] == 2_000
+    assert overview["summary_cost_microusd"] == 2500
+
+
+def test_summarize_history_is_unaffected_when_analytics_store_raises(
+    monkeypatch, caplog
+):
+    from berangaria.chat import summarization
+
+    class _Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, json, headers):
+            return summarization.httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Сводка несмотря на сбой БД"}}],
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": 100,
+                        "total_tokens": 1100,
+                    },
+                },
+                request=summarization.httpx.Request("POST", url),
+            )
+
+    def _boom(**kwargs):
+        raise RuntimeError("sqlite busy")
+
+    monkeypatch.setattr(summarization.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 2)
+    monkeypatch.setattr(summarization.analytics_store, "record_llm_usage", _boom)
+
+    history = _history(4)
+    with caplog.at_level("WARNING"):
+        result = asyncio.run(
+            summarization.summarize_history(history, key="group_-100")
+        )
+
+    assert result is not history
+    assert len(result) == 3
+    assert "Сводка несмотря на сбой БД" in result[0]["content"]
+    assert "не удалось записать usage суммаризации" in caplog.text

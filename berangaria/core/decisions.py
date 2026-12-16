@@ -15,6 +15,7 @@ from berangaria.config import (
     GEMINI_DECISION_MODEL,
     GEMINI_DECISION_TIMEOUT_SECONDS,
 )
+from berangaria.core.http_pool import get_async_client, is_async_client_patched
 
 logger = logging.getLogger(__name__)
 
@@ -258,11 +259,20 @@ async def evaluate_decisions(
 
     started_at = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=effective_timeout) as client:
+        if is_async_client_patched(httpx):
+            async with httpx.AsyncClient(timeout=effective_timeout) as client:
+                response = await client.post(
+                    GEMINI_DECISIONS_URL,
+                    json=payload,
+                    headers=headers,
+                )
+        else:
+            client = get_async_client("gemini")
             response = await client.post(
                 GEMINI_DECISIONS_URL,
                 json=payload,
                 headers=headers,
+                timeout=effective_timeout,
             )
     except (httpx.TimeoutException, TimeoutError) as exc:
         raise DecisionTransientError(

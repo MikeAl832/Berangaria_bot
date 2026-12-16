@@ -2738,3 +2738,48 @@ def test_memory_stages_share_identical_upper_source_bound(monkeypatch, tmp_path)
     assert hidden_tail.strip() not in seen_decisions["memory_verify"]
     assert head in seen_decisions["memory_intake"]
     assert head in seen_decisions["memory_verify"]
+
+
+def test_deepseek_json_reuses_pooled_async_client_across_calls(monkeypatch):
+    import httpx
+
+    from berangaria.core import http_pool
+
+    monkeypatch.setattr(memory_pipeline, "DEEPSEEK_API_KEY", "test-key")
+    seen_timeouts: list[float] = []
+
+    async def _run():
+        client = http_pool.get_async_client("deepseek")
+        client._mounts.clear()
+        client._transport = httpx.MockTransport(
+            lambda req: (
+                seen_timeouts.append(req.extensions["timeout"]["read"]),
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": '{"candidates": []}'},
+                            }
+                        ]
+                    },
+                ),
+            )[1]
+        )
+        try:
+            first = await memory_pipeline._deepseek_json(
+                system="sys", user="msg1", max_tokens=128
+            )
+            second = await memory_pipeline._deepseek_json(
+                system="sys", user="msg2", max_tokens=128
+            )
+            assert first == {"candidates": []}
+            assert second == {"candidates": []}
+            assert http_pool.get_async_client("deepseek") is client
+            assert client.is_closed is False
+            assert seen_timeouts == [pytest.approx(30.0), pytest.approx(30.0)]
+        finally:
+            await http_pool.close_all_async_clients()
+
+    asyncio.run(_run())

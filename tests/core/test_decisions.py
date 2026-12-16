@@ -411,3 +411,52 @@ def test_parse_answer_still_clamps_valid_finite_out_of_range_probabilities():
     assert isinstance(high, NoulAnswer)
     assert low.probability == 0.0
     assert high.probability == 1.0
+
+
+def test_evaluate_decisions_reuses_pooled_async_client_with_per_request_timeout(
+    monkeypatch,
+):
+    from berangaria.core import http_pool
+
+    monkeypatch.setattr(decisions, "GEMINI_API_KEY", "secret-key")
+    monkeypatch.setattr(decisions, "GEMINI_DECISION_MODEL", "gemini-decision-1")
+
+    seen_timeouts: list[float] = []
+
+    async def _run():
+        client = http_pool.get_async_client("gemini")
+        client._mounts.clear()
+        client._transport = httpx.MockTransport(
+            lambda req: (
+                seen_timeouts.append(req.extensions["timeout"]["read"]),
+                httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "q": {"type": "noul", "noul": 0.77, "confidence": 0.77}
+                        },
+                        "usage": {"total_input_tokens": 9},
+                    },
+                ),
+            )[1]
+        )
+        try:
+            r1 = await evaluate_decisions(
+                input_text="one",
+                questions={"q": noul_question("ok?")},
+                timeout=1.25,
+            )
+            r2 = await evaluate_decisions(
+                input_text="two",
+                questions={"q": noul_question("ok?")},
+                timeout=3.75,
+            )
+            assert isinstance(r1.answers["q"], NoulAnswer)
+            assert isinstance(r2.answers["q"], NoulAnswer)
+            assert http_pool.get_async_client("gemini") is client
+            assert client.is_closed is False
+            assert seen_timeouts == [pytest.approx(1.25), pytest.approx(3.75)]
+        finally:
+            await http_pool.close_all_async_clients()
+
+    asyncio.run(_run())

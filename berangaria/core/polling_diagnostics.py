@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from berangaria.core import alerts
 from berangaria.core.logging_setup import flush_log_handlers
 from berangaria.core.paths import project_path
 
@@ -33,6 +34,9 @@ CONFLICT_ESCALATION_THRESHOLD = 3
 CONFLICT_WINDOW_SECONDS = 60.0
 _POOL_TIMEOUT_WARN_INTERVAL_SECONDS = 60.0
 _POLL_PROBE_MARKER = "_berangaria_poll_probe"
+_POLL_STALL_OWNER_MESSAGE = (
+    "getUpdates не отвечает дольше порога; процесс выходит для авторестарта."
+)
 
 
 def _default_heartbeat_path() -> Path:
@@ -310,7 +314,9 @@ def poll_stall_should_exit(*, now: float | None = None) -> bool:
     return (clock - snap.started_at) > STALE_POLL_EXIT_SECONDS
 
 
-async def polling_heartbeat_loop(sleep=None, *, exit_fn=None) -> None:
+async def polling_heartbeat_loop(
+    sleep=None, *, exit_fn=None, bot=None
+) -> None:
     """Periodic INFO heartbeat, loop stamp, and stuck-polling exit guard."""
     sleeper = sleep if sleep is not None else asyncio.sleep
     killer = exit_fn if exit_fn is not None else os._exit
@@ -327,7 +333,30 @@ async def polling_heartbeat_loop(sleep=None, *, exit_fn=None) -> None:
                     ctx,
                 )
                 flush_log_handlers()
-                killer(1)
+                try:
+                    if bot is not None:
+                        await asyncio.wait_for(
+                            alerts.notify_owner(
+                                bot,
+                                category="Polling stall",
+                                message=_POLL_STALL_OWNER_MESSAGE,
+                                detail=ctx,
+                            ),
+                            timeout=8.0,
+                        )
+                except asyncio.CancelledError:
+                    logger.critical(
+                        "Polling stall notify cancelled; всё равно выходим | %s",
+                        ctx,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Polling stall notify не удался; всё равно выходим | %s",
+                        ctx,
+                    )
+                finally:
+                    flush_log_handlers()
+                    killer(1)
                 return
             touch_loop_beat()
             snap = snapshot()

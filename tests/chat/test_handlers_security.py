@@ -23,6 +23,10 @@ class _ForbiddenMediaMessage:
     def sticker(self):
         raise AssertionError("sticker must not be accessed before authorization")
 
+    @property
+    def document(self):
+        raise AssertionError("document must not be accessed before authorization")
+
     async def reply_text(self, text, **kwargs):
         self.replies.append(text)
 
@@ -170,6 +174,15 @@ def test_sticker_access_checked_before_media_processing(monkeypatch):
     update = _Update()
 
     asyncio.run(handlers.handle_sticker(update, _Context()))
+
+    assert update.message.replies == ["Не разговариваю с незнакомцами."]
+
+
+def test_document_access_checked_before_document_processing(monkeypatch):
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+    update = _Update()
+
+    asyncio.run(handlers.handle_document(update, _Context()))
 
     assert update.message.replies == ["Не разговариваю с незнакомцами."]
 
@@ -399,6 +412,7 @@ def test_native_other_bot_message_tagged_as_bot_and_excluded_from_memory(monkeyp
 def test_stranger_bot_in_private_chat_is_ignored_silently(monkeypatch):
     monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: False)
     replies = []
+    knocks = []
     chat = SimpleNamespace(id=777, type="private")
     msg = SimpleNamespace(
         chat=chat,
@@ -411,10 +425,62 @@ def test_stranger_bot_in_private_chat_is_ignored_silently(monkeypatch):
         effective_chat=chat,
         effective_user=SimpleNamespace(id=777, first_name="SpamBot", is_bot=True),
     )
-    context = SimpleNamespace(bot=SimpleNamespace(id=999))
+
+    async def fake_send_message(**kwargs):
+        knocks.append(kwargs)
+
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            id=999,
+            username="ber_bot",
+            first_name="Бер",
+            send_message=fake_send_message,
+        )
+    )
 
     asyncio.run(handlers.queue_message(update, context, text="spam"))
     assert replies == []
+    assert knocks == []
+
+
+def test_stranger_bot_in_unknown_group_with_mention_is_ignored_silently_without_knock(
+    monkeypatch,
+):
+    handlers.reset_knock_throttle()
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-100])
+    replies = []
+    knocks = []
+    chat = SimpleNamespace(id=-777, type="supergroup", title="Чужая")
+    msg = SimpleNamespace(
+        chat=chat,
+        message_id=2,
+        text="@ber_bot привет!",
+        caption=None,
+        reply_to_message=None,
+        reply_text=lambda text, **kw: asyncio.sleep(0, result=replies.append(text)),
+    )
+    update = SimpleNamespace(
+        message=msg,
+        effective_chat=chat,
+        effective_user=SimpleNamespace(id=888, first_name="OtherBot", is_bot=True),
+    )
+
+    async def fake_send_message(**kwargs):
+        knocks.append(kwargs)
+
+    context = SimpleNamespace(
+        bot=SimpleNamespace(
+            id=999,
+            username="ber_bot",
+            first_name="Бер",
+            send_message=fake_send_message,
+        )
+    )
+
+    asyncio.run(handlers.queue_message(update, context, text=msg.text))
+    assert replies == []
+    assert knocks == []
 
 
 def _queue_group_message_and_get_entry(

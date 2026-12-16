@@ -9,10 +9,17 @@ from datetime import UTC, datetime
 
 import httpx
 
+from berangaria.analytics import store as analytics_store
+from berangaria.chat import llm_diagnostics
 from berangaria.chat.history_rendering import renumber_sids
 from berangaria.config import (
     CHAT_API_URL,
+    CHAT_PROVIDER,
     MODEL,
+    PRICE_COMPLETION,
+    PRICE_PROMPT_CACHE_HIT,
+    PRICE_PROMPT_CACHE_MISS,
+    PRICE_PROMPT_CACHE_WRITE,
     SUMMARY_GENERATION_PARAMS,
     SUMMARY_INTERVAL,
     SUMMARY_MAX_CHARS,
@@ -114,8 +121,113 @@ def _bound_summary(text: str, limit: int) -> str:
     return prefix.rstrip()
 
 
+def _parse_history_key(key: str | None) -> tuple[int, str]:
+    """Extract (chat_id, chat_type) from canonical ``private_<id>`` / ``group_<id>`` keys."""
+    if not isinstance(key, str):
+        return 0, "unknown"
+    for prefix, chat_type in (("private_", "private"), ("group_", "group")):
+        if key.startswith(prefix):
+            raw_id = key[len(prefix):]
+            try:
+                return int(raw_id), chat_type
+            except ValueError:
+                return 0, "unknown"
+    return 0, "unknown"
+
+
+def _estimate_summary_cost(
+    usage: dict,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+    cache_write_tokens: int,
+) -> float:
+    """Prefer provider-billed ``usage.cost``; otherwise estimate from configured prices."""
+    billed = usage.get("cost")
+    if billed is not None and not isinstance(billed, bool):
+        try:
+            return max(0.0, float(billed))
+        except (TypeError, ValueError):
+            pass
+
+    cached = max(0, int(cached_tokens or 0))
+    written = max(0, int(cache_write_tokens or 0))
+    uncached = max(0, int(prompt_tokens or 0) - cached - written)
+    return (
+        (uncached / 1_000_000) * PRICE_PROMPT_CACHE_MISS
+        + (cached / 1_000_000) * PRICE_PROMPT_CACHE_HIT
+        + (written / 1_000_000) * PRICE_PROMPT_CACHE_WRITE
+        + (max(0, int(completion_tokens or 0)) / 1_000_000) * PRICE_COMPLETION
+    )
+
+
+def _record_summary_usage(data: dict, *, key: str | None) -> None:
+    """Best-effort usage/cost accounting for a completed summarization call."""
+    try:
+        raw_usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(raw_usage, dict) or not raw_usage:
+            return
+
+        prompt_tokens = llm_diagnostics._nonneg_int(raw_usage.get("prompt_tokens"))
+        completion_tokens = llm_diagnostics._nonneg_int(
+            raw_usage.get("completion_tokens")
+        )
+        total_tokens = llm_diagnostics._nonneg_int(raw_usage.get("total_tokens"))
+        if total_tokens == 0 and (prompt_tokens or completion_tokens):
+            total_tokens = prompt_tokens + completion_tokens
+        cached_tokens = llm_diagnostics.cached_prompt_tokens(raw_usage)
+        details = raw_usage.get("prompt_tokens_details")
+        cache_write_tokens = (
+            llm_diagnostics._nonneg_int(details.get("cache_write_tokens"))
+            if isinstance(details, dict)
+            else 0
+        )
+        total_cost = _estimate_summary_cost(
+            raw_usage,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+        )
+        provider_name = str(data.get("provider") or CHAT_PROVIDER)
+        model_name = str(data.get("model") or MODEL)
+        chat_id, chat_type = _parse_history_key(key)
+        user_id = chat_id if chat_type == "private" else 0
+
+        logger.info(
+            "📝 Стоимость суммаризации: [bright_green]$%.6f[/] "
+            "(prompt=%s, кэш=%s, ответ=%s, chat=%s)",
+            total_cost,
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            key or "unknown",
+        )
+        analytics_store.record_llm_usage(
+            chat_id=chat_id,
+            chat_type=chat_type,
+            user_id=user_id,
+            user_name="Суммаризация",
+            provider=provider_name,
+            model=model_name,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            cost_usd=total_cost,
+            call_kind="summary",
+        )
+    except Exception as exc:
+        logger.warning("Аналитика: не удалось записать usage суммаризации: %s", exc)
+
+
 async def summarize_history(
-    history: list, *, session_id: str | None = None
+    history: list,
+    *,
+    session_id: str | None = None,
+    key: str | None = None,
 ) -> list:
     """Compress older entries while leaving the live history untouched on failure."""
     to_summarize = history[:-SUMMARY_INTERVAL]
@@ -198,6 +310,7 @@ async def summarize_history(
             if not summary:
                 raise ValueError("резюме пустое после очистки thinking-тегов")
             summary = _bound_summary(_redact_credentials(summary), SUMMARY_MAX_CHARS)
+            _record_summary_usage(data, key=key)
             logger.info("📝 Резюме истории получено (%s символов)", len(summary))
             return [
                 {

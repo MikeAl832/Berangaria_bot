@@ -9,7 +9,7 @@ from berangaria.core.utils import strip_tiktok_urls
 
 _EVENT_TAG_RE = re.compile(r"(?:^|\s)\[Event:\s*")
 _METADATA_TAG_RE = re.compile(
-    r"\[(?:Image description|Video description|Audio description|"
+    r"\[(?:Image description|Video description|Audio description|Document|Poll|"
     r"Context from memory|Previous conversation summary|User|Owner|Bot|Time|"
     r"Event|Reply to|Quoted message|Selected quote|Forwarded from[^:\]]*):"
     r"(?:[^\[\]]|\[(?!Message:))*?\]",
@@ -47,6 +47,22 @@ def _format_reaction_note_part(reaction: dict, mid_to_sid: dict) -> str:
     if sid is not None:
         return f"{emoji} на [#{sid}] «{quote}»" if quote else f"{emoji} на [#{sid}]"
     return f"{emoji} на «{quote}»" if quote else emoji
+
+
+def _format_sticker_note_part(sticker: dict) -> str:
+    raw_desc = sticker.get("desc")
+    description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+    if len(description) > 80:
+        description = description[:80] + "…"
+    emotion = sticker.get("emotion")
+    part = f"[{emotion}] «{description}»" if emotion else f"«{description}»"
+    raw_text = sticker.get("text_on_sticker")
+    text_on = raw_text.strip() if isinstance(raw_text, str) else ""
+    if text_on:
+        if len(text_on) > 60:
+            text_on = text_on[:60] + "…"
+        part += f" (текст: «{text_on}»)"
+    return part
 
 
 def _render_assistant_message(message: dict, content: str) -> dict:
@@ -202,15 +218,7 @@ def render_history_for_api(
             parts = [_format_reaction_note_part(item, mid_to_sid) for item in reactions]
             notes.append("Ты поставила реакцию " + ", ".join(parts) + ".")
         if stickers:
-            parts = []
-            for sticker in stickers:
-                description = (sticker.get("desc") or "").strip()
-                if len(description) > 80:
-                    description = description[:80] + "…"
-                emotion = sticker.get("emotion")
-                parts.append(
-                    f"[{emotion}] «{description}»" if emotion else f"«{description}»"
-                )
+            parts = [_format_sticker_note_part(sticker) for sticker in stickers]
             notes.append("Ты отправила стикер " + ", ".join(parts) + ".")
         if incoming:
             quote = content.strip()

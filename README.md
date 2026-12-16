@@ -21,7 +21,11 @@ Telegram bot built on Python 3.11 and `python-telegram-bot` (cloud Bot API), des
 - **Switchable image vision (`image_vision_provider: "chat" | "gemini"`)**:
   - `"chat"` (default): photos, `media_group_id` photo albums, and static WebP stickers go directly into the chat model as `image_url` blocks via bounded in-memory LRU cache (`media_image_cache`) without bloating SQLite.
   - `"gemini"`: describes images via Gemini for text-only chat models.
-- **Video & voice understanding**: videos, video notes (circles), video stickers, and voice/audio messages are processed via cloud Bot API (`<= 20 MiB`) and analyzed/transcribed by Gemini.
+- **Video, audio, documents, polls & YouTube understanding**:
+  - Videos, video notes (circles), video stickers, and voice/audio messages are processed via cloud Bot API (`<= 20 MiB`) and analyzed/transcribed by Gemini.
+  - Telegram documents: uncompressed images go to vision, allowlisted UTF-8 text/code/log/config files (`<= 1 MiB`) are read directly (`$0` vision cost), and PDFs are analyzed by Gemini.
+  - Telegram polls are passively captured into chat history (`[Poll: ...]`) without polluting long-term memory.
+  - `read_url` supports YouTube URLs (oEmbed metadata + transcript/caption extraction) alongside DeepSeek Fetch and SSRF-hardened direct HTTP reading.
 - **Native Bot-to-Bot visibility**: supports Telegram's native Bot-to-Bot Communication Mode (`@BotFather`), tagging peer bots as `[Bot: Name]`, excluding them from long-term memory, and silently ignoring unauthorized stranger bots in private chat to prevent loops.
 - **Natural Telegram actions**:
   - `send_sticker`: single-step semantic vector search in Qdrant (`200+` indexed Russian emotion/occasion tags).
@@ -29,7 +33,10 @@ Telegram bot built on Python 3.11 and `python-telegram-bot` (cloud Bot API), des
   - `reply_to_message`: targeted reply to `[#N]` handles with optional exact UTF-16 `quote` highlighting.
   - `send_messages`: addressed bursts of 1–5 short bubbles, each with independent `reply_to`.
   - Streaming drafts (`send_message_draft`) in private chats; clean single-delivery turns in groups.
-- **Content-free analytics**: `/stats`, `/top` chat leaderboards, `/ping` health check, and owner-only `/dashboard` in DM.
+- **Dynamic access control & sticker learning**:
+  - Runtime allowlist management via `/access`, `/allow` (ID or reply to a forwarded message), `/deny`, and throttled owner DM "knock" approvals with inline Allow/Ignore buttons (stranger bots remain silently dropped).
+  - Live sticker catalogue learning via `/steal` (reply to a sticker) and `/addpack` (pack name or `t.me/addstickers/...` URL), persisted in SQLite and synced to Qdrant across restarts and index rebuilds.
+- **Content-free analytics & health diagnostics**: `/stats`, `/top` chat leaderboards, `/ping` liveness check, owner-only `/health` live diagnostics, and `/dashboard` in DM (including `Чаты` per-chat cost breakdown and `Система` live health tabs).
 
 ## Quick Start
 
@@ -87,7 +94,13 @@ $env:QDRANT_PATH = "qdrant_local"
 | `/top` | Current-chat activity leaderboards | Allowed users/groups |
 | `/summarize` | Compress older chat history immediately | All / Admin\* |
 | `/random <0-100>` | Set base random reply probability in groups | All / Admin\* |
-| `/dashboard` | Token, cost, cache-hit, and alert analytics | Owner DM only |
+| `/dashboard` | Token, cost, cache-hit, per-chat (`Чаты`), alert, and live `Система` analytics | Owner DM only |
+| `/health` | Live polling, LLM cache, Qdrant/Mem0, queue, cache, and disk diagnostics | Owner DM only |
+| `/access` | Show effective user/group allowlists and dynamic SQLite overrides | Owner DM only |
+| `/allow [user\|group] <id>` | Grant access by ID (or reply `/allow` to a forwarded message) | Owner DM only |
+| `/deny [user\|group] <id>` | Revoke user/group access (never revokes owner) | Owner DM only |
+| `/steal` | Caption and add a replied-to sticker into the bot's Qdrant index | Owner (DM / groups) |
+| `/addpack <pack\|url>` | Background-index a Telegram sticker pack into SQLite + Qdrant | Owner (DM / groups) |
 
 \* Admin-only in groups when `admin_mode: true` in `config.yaml`.
 

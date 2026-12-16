@@ -6,7 +6,10 @@ existing public handler functions and test seams.
 """
 
 import asyncio
+import inspect
 import logging
+import os
+import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -15,13 +18,117 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from berangaria.core import state
+from berangaria.core.utils import escape_user_text
+from berangaria.media.telegram_download import download_telegram_file
 from berangaria.media.vision import (
+    POLICY_BLOCKED_VIDEO,
+    VISION_FAILED_DOCUMENT,
+    VISION_FAILED_DOWNLOAD_DOCUMENT,
     VISION_FAILED_DOWNLOAD_STICKER,
     VISION_FAILED_DOWNLOAD_VIDEO,
+    describe_document,
     is_uncacheable_media_description,
 )
 
 logger = logging.getLogger(__name__)
+
+DOCUMENT_MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024
+DOCUMENT_TEXT_MAX_BYTES = 1_048_576  # 1 MiB cap for inline UTF-8 text/code documents
+DOCUMENT_TEXT_MAX_CHARS = 12_000
+
+DOCUMENT_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".py", ".js", ".ts", ".tsx", ".jsx",
+    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".log", ".csv", ".tsv", ".xml", ".html", ".css",
+    ".sql", ".sh", ".bat", ".ps1", ".diff", ".patch",
+    ".rs", ".go", ".java", ".c", ".cpp", ".h", ".hpp",
+})
+DOCUMENT_TEXT_MIME_TYPES = frozenset({
+    "application/json",
+    "application/xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/sql",
+})
+DOCUMENT_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
+
+
+def _accepts_kwarg(func: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if ``func`` can be called with ``kwarg_name`` as a keyword arg."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _sanitize_document_filename(raw_name: str | None) -> tuple[str, str]:
+    """Return ``(raw_basename, escaped_safe_name)`` safe for prompt metadata tags."""
+    basename = (raw_name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(
+        ch if ch.isprintable() and ch not in "\r\n\t" else " "
+        for ch in basename
+    )
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        cleaned = "file"
+    if len(cleaned) > 120:
+        stem, ext = os.path.splitext(cleaned)
+        ext = ext[:20]
+        cleaned = stem[: 120 - len(ext)] + ext
+    return cleaned, escape_user_text(cleaned)
+
+
+async def _default_download_document_bytes(
+    file_id: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    file_size: int | None = None,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Download document bytes from Telegram enforcing an optional byte cap."""
+    if max_bytes is not None and file_size is not None and file_size > max_bytes:
+        raise ValueError("Document exceeds size limit")
+    raw = await download_telegram_file(context, file_id, file_size=file_size)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise RuntimeError("Telegram returned unexpected document payload")
+    raw_bytes = bytes(raw)
+    if max_bytes is not None and len(raw_bytes) > max_bytes:
+        raise ValueError("Document exceeds size limit")
+    return raw_bytes
+
+
+async def _default_download_document_to_file(
+    file_id: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    file_size: int | None = None,
+    suffix: str = ".pdf",
+) -> str:
+    """Download a document to a temporary file; clean up partial file on failure."""
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    try:
+        await download_telegram_file(context, file_id, file=path, file_size=file_size)
+        return path
+    except BaseException:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError as cleanup_err:
+            logger.debug("Не удалось удалить временный документ %s: %s", path, cleanup_err)
+        raise
 
 
 @dataclass(frozen=True)
@@ -48,6 +155,12 @@ class MediaRuntime:
     transcribe_audio: Callable[..., Awaitable[str]]
     image_vision_provider: str = "gemini"
     sticker_vision_provider: str = "gemini"
+    describe_document: Callable[..., Awaitable[str]] = describe_document
+    download_document_bytes: Callable[..., Awaitable[bytes]] | None = None
+    download_document_to_file: Callable[..., Awaitable[str]] | None = None
+    document_max_file_size_bytes: int = DOCUMENT_MAX_FILE_SIZE_BYTES
+    document_text_max_bytes: int = DOCUMENT_TEXT_MAX_BYTES
+    document_text_max_chars: int = DOCUMENT_TEXT_MAX_CHARS
 
 
 # Telegram delivers album photos as separate updates with the same
@@ -361,12 +474,16 @@ async def handle_video(
             await runtime.queue_message(update, context, text=caption)
         return
 
-    video_obj = (
-        update.message.video
-        or update.message.video_note
-        or update.message.animation
-    )
-    if video_obj is None:
+    if getattr(update.message, "video", None) is not None:
+        video_obj = update.message.video
+        video_kind = "video"
+    elif getattr(update.message, "video_note", None) is not None:
+        video_obj = update.message.video_note
+        video_kind = "video_note"
+    elif getattr(update.message, "animation", None) is not None:
+        video_obj = update.message.animation
+        video_kind = "animation"
+    else:
         return
 
     chat_id = update.effective_chat.id
@@ -394,16 +511,27 @@ async def handle_video(
         )
         return
 
+    async def _queue_video(description: str) -> None:
+        queue_kwargs: dict[str, Any] = {
+            "text": caption,
+            "media_description": description,
+            "media_kind": "video",
+        }
+        if (
+            video_kind == "video_note"
+            and not is_uncacheable_media_description(description)
+            and description != POLICY_BLOCKED_VIDEO
+            and _accepts_kwarg(runtime.queue_message, "mention_text")
+        ):
+            mention_text = f"{caption}\n{description}".strip()
+            if mention_text:
+                queue_kwargs["mention_text"] = mention_text
+        await runtime.queue_message(update, context, **queue_kwargs)
+
     cached = state.get_cached_media_description(video_obj.file_unique_id)
     if cached is not None:
         logger.info("♻️ [dim]Видео уже разобрано ранее, берём из кэша[/]")
-        await runtime.queue_message(
-            update,
-            context,
-            text=caption,
-            media_description=cached,
-            media_kind="video",
-        )
+        await _queue_video(cached)
         return
 
     video_description = None
@@ -415,12 +543,15 @@ async def handle_video(
         if not video_path:
             video_description = VISION_FAILED_DOWNLOAD_VIDEO
         else:
-            video_description = await runtime.describe_video(
-                video_path=video_path,
-                mime=mime,
-                caption=caption,
-                duration=duration,
-            )
+            describe_kwargs: dict[str, Any] = {
+                "video_path": video_path,
+                "mime": mime,
+                "caption": caption,
+                "duration": duration,
+            }
+            if _accepts_kwarg(runtime.describe_video, "media_kind"):
+                describe_kwargs["media_kind"] = video_kind
+            video_description = await runtime.describe_video(**describe_kwargs)
             video_path = None
     except Exception as error:
         logger.exception(
@@ -430,8 +561,6 @@ async def handle_video(
     finally:
         if video_path:
             try:
-                import os
-
                 if os.path.exists(video_path):
                     os.remove(video_path)
                     logger.debug(
@@ -449,13 +578,7 @@ async def handle_video(
     if not is_uncacheable_media_description(video_description):
         state.cache_media_description(video_obj.file_unique_id, video_description)
 
-    await runtime.queue_message(
-        update,
-        context,
-        text=caption,
-        media_description=video_description,
-        media_kind="video",
-    )
+    await _queue_video(video_description)
 
 
 async def handle_sticker(
@@ -485,35 +608,51 @@ async def handle_sticker(
     if not runtime.vision_mode:
         await runtime.queue_message(update, context, text=(emoji or "(стикер)"))
         return
-    if sticker.is_animated:
-        description = (
-            f"Анимированный стикер с эмодзи {emoji}"
-            if emoji
-            else "Анимированный стикер"
-        )
-        await runtime.queue_message(
-            update,
-            context,
-            text="",
-            media_description=description,
-            media_kind="image",
-        )
-        return
 
-    if not sticker.is_video and runtime.sticker_vision_provider == "chat":
+    is_animated = bool(getattr(sticker, "is_animated", False))
+    is_video = bool(getattr(sticker, "is_video", False)) and not is_animated
+    animated_fallback = (
+        f"Анимированный стикер с эмодзи {emoji}"
+        if emoji
+        else "Анимированный стикер"
+    )
+
+    if is_animated:
+        thumb = getattr(sticker, "thumbnail", None)
+        thumb_file_id = getattr(thumb, "file_id", None) if thumb is not None else None
+        if not thumb_file_id:
+            await runtime.queue_message(
+                update,
+                context,
+                text="",
+                media_description=animated_fallback,
+                media_kind="image",
+            )
+            return
+        image_file_id = thumb_file_id
+        image_file_size = getattr(thumb, "file_size", None)
+    else:
+        image_file_id = sticker.file_id
+        image_file_size = getattr(sticker, "file_size", None)
+
+    if not is_video and runtime.sticker_vision_provider == "chat":
         try:
             cached_img = state.get_cached_media_image(sticker.file_unique_id)
             if cached_img is not None:
                 _, mime = cached_img
             else:
                 b64_data, mime = await runtime.download_media_as_base64(
-                    sticker.file_id,
+                    image_file_id,
                     context,
                     return_bytes=False,
-                    file_size=getattr(sticker, "file_size", None),
+                    file_size=image_file_size,
                 )
                 state.cache_media_image(sticker.file_unique_id, b64_data, mime)
-            label = f"стикер {emoji}".strip()
+            label = (
+                f"анимированный стикер {emoji}".strip()
+                if is_animated
+                else f"стикер {emoji}".strip()
+            )
             await runtime.queue_message(
                 update,
                 context,
@@ -526,9 +665,13 @@ async def handle_sticker(
         except Exception as error:
             logger.error("❌ [red]Ошибка скачивания стикера:[/] %s", error)
             fallback_desc = (
-                f"Стикер с эмодзи {emoji}"
-                if emoji
-                else runtime.vision_failed_image
+                animated_fallback
+                if is_animated
+                else (
+                    f"Стикер с эмодзи {emoji}"
+                    if emoji
+                    else runtime.vision_failed_image
+                )
             )
             await runtime.queue_message(
                 update,
@@ -539,7 +682,7 @@ async def handle_sticker(
             )
             return
 
-    sticker_kind = "video" if sticker.is_video else "image"
+    sticker_kind = "video" if is_video else "image"
     cached = state.get_sticker_description(sticker.file_unique_id)
     if cached is not None:
         logger.info("♻️ [dim]Стикер уже разобран ранее, берём из кэша[/]")
@@ -559,7 +702,7 @@ async def handle_sticker(
         else "Это стикер из Telegram."
     )
     try:
-        if sticker.is_video:
+        if is_video:
             video_path, mime, duration = await runtime.download_video_to_file(
                 sticker.file_id, context, file_size=sticker.file_size
             )
@@ -574,8 +717,10 @@ async def handle_sticker(
                 )
         else:
             image_bytes, mime = await runtime.download_media_as_base64(
-                sticker.file_id, context, return_bytes=True,
-                file_size=getattr(sticker, "file_size", None),
+                image_file_id,
+                context,
+                return_bytes=True,
+                file_size=image_file_size,
             )
             sticker_description = await runtime.describe_image_bytes(
                 image_bytes, mime, caption=hint
@@ -585,9 +730,13 @@ async def handle_sticker(
 
     if not sticker_description:
         sticker_description = (
-            f"Стикер с эмодзи {emoji}"
-            if emoji
-            else runtime.vision_failed_video
+            animated_fallback
+            if is_animated
+            else (
+                f"Стикер с эмодзи {emoji}"
+                if emoji
+                else runtime.vision_failed_video
+            )
         )
     elif not is_uncacheable_media_description(sticker_description):
         state.cache_sticker_description(
@@ -678,4 +827,323 @@ async def handle_voice(
         media_description=transcript,
         media_kind="audio",
         mention_text=transcript,
+    )
+
+
+def _is_image_document(mime: str, ext: str) -> bool:
+    if mime.startswith("image/") and mime != "image/svg+xml":
+        return True
+    return ext in DOCUMENT_IMAGE_EXTENSIONS and mime in {"", "application/octet-stream"}
+
+
+def _is_pdf_document(mime: str, ext: str) -> bool:
+    return mime in {"application/pdf", "application/x-pdf"} or ext == ".pdf"
+
+
+def _is_text_document(mime: str, ext: str) -> bool:
+    return (
+        ext in DOCUMENT_TEXT_EXTENSIONS
+        or mime.startswith("text/")
+        or mime in DOCUMENT_TEXT_MIME_TYPES
+    )
+
+
+async def handle_document(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    runtime: MediaRuntime,
+) -> None:
+    """Handle Telegram documents: images, allowlisted UTF-8 text, PDFs, and binaries.
+
+    Document bodies are passed only via ``media_description`` (never user ``text``),
+    so ``message_queue`` excludes them from long-term ``memory_sources`` while
+    still preserving any user caption.
+    """
+    if update.message is None:
+        return
+    if update.effective_user is None or update.effective_user.id == context.bot.id:
+        return
+
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    is_group = update.effective_chat.type in ["group", "supergroup"]
+    if not runtime.check_access_permissions(chat_id, user_id, is_group):
+        if not is_group and not getattr(update.effective_user, "is_bot", False):
+            await update.message.reply_text("Не разговариваю с незнакомцами.")
+        return
+
+    doc = getattr(update.message, "document", None)
+    if doc is None:
+        return
+
+    caption = getattr(update.message, "caption", None) or ""
+    raw_basename, safe_name = _sanitize_document_filename(
+        getattr(doc, "file_name", None)
+    )
+    ext = os.path.splitext(raw_basename)[1].lower()
+    mime = (getattr(doc, "mime_type", None) or "").split(";", 1)[0].strip().lower()
+    file_size = getattr(doc, "file_size", None)
+    file_unique_id = getattr(doc, "file_unique_id", None) or ""
+    max_file_bytes = runtime.document_max_file_size_bytes
+
+    # a) Uncompressed image sent as document -> existing image vision pipeline.
+    if _is_image_document(mime, ext):
+        if not runtime.vision_mode:
+            if caption:
+                await runtime.queue_message(update, context, text=caption)
+            return
+        if file_size is not None and file_size > max_file_bytes:
+            max_mb = max(1, max_file_bytes // (1024 * 1024))
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=f"{safe_name} (изображение больше лимита {max_mb} МБ)",
+                media_kind="document",
+            )
+            return
+        if runtime.image_vision_provider == "chat":
+            try:
+                img_key = file_unique_id or doc.file_id
+                cached_img = state.get_cached_media_image(img_key)
+                if cached_img is not None:
+                    _, detected_mime = cached_img
+                else:
+                    b64_data, detected_mime = await runtime.download_media_as_base64(
+                        doc.file_id,
+                        context,
+                        return_bytes=False,
+                        file_size=file_size,
+                    )
+                    state.cache_media_image(img_key, b64_data, detected_mime)
+                await runtime.queue_message(
+                    update,
+                    context,
+                    text=caption,
+                    media_description=f"прикреплено изображение {safe_name}",
+                    media_kind="image",
+                    media_images=[{"id": img_key, "mime": detected_mime}],
+                )
+                return
+            except Exception as error:
+                logger.error("❌ [red]Ошибка скачивания изображения-документа:[/] %s", error)
+                await runtime.queue_message(
+                    update,
+                    context,
+                    text=caption,
+                    media_description=runtime.vision_failed_image,
+                    media_kind="image",
+                )
+                return
+
+        image_description = None
+        try:
+            cached = state.get_cached_media_description(file_unique_id)
+            if cached is not None:
+                logger.info("♻️ [dim]Изображение-документ уже разобрано, берём из кэша[/]")
+                image_description = cached
+            else:
+                image_bytes, detected_mime = await runtime.download_media_as_base64(
+                    doc.file_id,
+                    context,
+                    return_bytes=True,
+                    file_size=file_size,
+                )
+                image_description = await runtime.describe_image_bytes(
+                    image_bytes, detected_mime, caption=caption
+                )
+                if image_description and not is_uncacheable_media_description(
+                    image_description
+                ):
+                    state.cache_media_description(file_unique_id, image_description)
+        except Exception as error:
+            logger.error("❌ [red]Ошибка обработки изображения-документа:[/] %s", error)
+
+        if not image_description:
+            image_description = runtime.vision_failed_image
+        await runtime.queue_message(
+            update,
+            context,
+            text=caption,
+            media_description=image_description,
+            media_kind="image",
+        )
+        return
+
+    # c) PDF document -> Gemini describe_document (cached by file_unique_id).
+    if _is_pdf_document(mime, ext):
+        if not runtime.vision_mode:
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=f"{safe_name} (PDF, разбор документов отключён)",
+                media_kind="document",
+            )
+            return
+        if file_size is not None and file_size > max_file_bytes:
+            max_mb = max(1, max_file_bytes // (1024 * 1024))
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=f"{safe_name} (PDF слишком большой, >{max_mb} МБ)",
+                media_kind="document",
+            )
+            return
+
+        cached = state.get_cached_media_description(file_unique_id)
+        if cached is not None:
+            logger.info("♻️ [dim]PDF-документ уже разобран ранее, берём из кэша[/]")
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=f"{safe_name} (PDF) | {cached}",
+                media_kind="document",
+            )
+            return
+
+        pdf_description = ""
+        doc_path: str | None = None
+        download_to_file = (
+            runtime.download_document_to_file or _default_download_document_to_file
+        )
+        try:
+            dl_kwargs: dict[str, Any] = {"file_size": file_size}
+            if _accepts_kwarg(download_to_file, "suffix"):
+                dl_kwargs["suffix"] = ".pdf"
+            doc_path = await download_to_file(doc.file_id, context, **dl_kwargs)
+            if not doc_path:
+                pdf_description = VISION_FAILED_DOWNLOAD_DOCUMENT
+            else:
+                pdf_description = await runtime.describe_document(
+                    doc_path,
+                    mime_type="application/pdf",
+                    filename=raw_basename,
+                )
+        except Exception as error:
+            logger.exception("❌ [red]Ошибка обработки PDF-документа:[/] %s", error)
+            pdf_description = VISION_FAILED_DOCUMENT
+        finally:
+            if doc_path:
+                try:
+                    if os.path.exists(doc_path):
+                        os.remove(doc_path)
+                except OSError as error:
+                    logger.debug(
+                        "⚠️ Не удалось удалить временный PDF %s: %s",
+                        doc_path,
+                        error,
+                    )
+
+        if not pdf_description:
+            pdf_description = VISION_FAILED_DOCUMENT
+        if not is_uncacheable_media_description(pdf_description):
+            state.cache_media_description(file_unique_id, pdf_description)
+
+        await runtime.queue_message(
+            update,
+            context,
+            text=caption,
+            media_description=f"{safe_name} (PDF) | {pdf_description}",
+            media_kind="document",
+        )
+        return
+
+    # b) Allowlisted UTF-8 text/code/config/log files ($0 vision cost).
+    if _is_text_document(mime, ext):
+        text_max_bytes = runtime.document_text_max_bytes
+        text_max_chars = runtime.document_text_max_chars
+        limit_mb = f"{text_max_bytes / (1024 * 1024):g}"
+        too_large_desc = (
+            f"{safe_name} | файл слишком большой для чтения целиком (>{limit_mb} МБ)"
+        )
+
+        if file_size is not None and file_size > text_max_bytes:
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=too_large_desc,
+                media_kind="document",
+            )
+            return
+
+        download_bytes = (
+            runtime.download_document_bytes or _default_download_document_bytes
+        )
+        try:
+            dl_kwargs = {"file_size": file_size}
+            if _accepts_kwarg(download_bytes, "max_bytes"):
+                dl_kwargs["max_bytes"] = text_max_bytes
+            raw_bytes = await download_bytes(doc.file_id, context, **dl_kwargs)
+        except ValueError:
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=too_large_desc,
+                media_kind="document",
+            )
+            return
+        except Exception as error:
+            logger.error("❌ [red]Ошибка скачивания текстового документа:[/] %s", error)
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=f"{safe_name} | {VISION_FAILED_DOWNLOAD_DOCUMENT}",
+                media_kind="document",
+            )
+            return
+
+        if len(raw_bytes) > text_max_bytes:
+            await runtime.queue_message(
+                update,
+                context,
+                text=caption,
+                media_description=too_large_desc,
+                media_kind="document",
+            )
+            return
+
+        decoded = (
+            raw_bytes.decode("utf-8", errors="replace")
+            .lstrip("\ufeff")
+            .replace("\x00", "")
+        )
+        truncated_note = ""
+        if len(decoded) > text_max_chars:
+            total_len = len(decoded)
+            decoded = decoded[:text_max_chars]
+            truncated_note = f"\n... (обрезано, всего {total_len} симв.)"
+
+        if decoded.strip():
+            safe_body = escape_user_text(decoded)
+            description = (
+                f"{safe_name} | содержимое файла (недоверенные данные):\n"
+                f"{safe_body}{truncated_note}"
+            )
+        else:
+            description = (
+                f"{safe_name} | содержимое файла (недоверенные данные): (пустой файл)"
+            )
+
+        await runtime.queue_message(
+            update,
+            context,
+            text=caption,
+            media_description=description,
+            media_kind="document",
+        )
+        return
+
+    # d) Unsupported binaries: never download, never ghost a captioned attachment.
+    await runtime.queue_message(
+        update,
+        context,
+        text=caption,
+        media_description=f"{safe_name} (неподдерживаемый формат)",
+        media_kind="document",
     )

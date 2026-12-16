@@ -70,6 +70,7 @@ class QueueRuntime:
     send_llm_request: Callable[..., Awaitable[TurnOutcome]]
     process_buffered_messages: Callable[..., Awaitable[TurnOutcome]]
     decide_ambient_reply: Callable[..., Awaitable[Any]] | None = None
+    on_unauthorized_human: Callable[..., Awaitable[None]] | None = None
 
 
 def _build_memory_context_snippet(
@@ -108,7 +109,15 @@ def _build_memory_context_snippet(
             clean = " ".join(raw.split())
             if not clean or clean in {"(без текста)", "(сообщение без текста)", "без текста", "сообщение без текста"}:
                 continue
-            if clean.startswith(("[Image description:", "[Video description:", "[Audio description:")):
+            if clean.startswith(
+                (
+                    "[Image description:",
+                    "[Video description:",
+                    "[Audio description:",
+                    "[Document:",
+                    "[Poll:",
+                )
+            ):
                 continue
             picked.append(f"{speaker}: {clean[:220]}")
             seen_texts.add(clean[:220])
@@ -127,7 +136,15 @@ def _build_memory_context_snippet(
     if (
         reply_clean
         and reply_clean not in {"сообщение без текста", "(сообщение без текста)"}
-        and not reply_clean.startswith(("[Image description", "[Video description", "[Audio description"))
+        and not reply_clean.startswith(
+            (
+                "[Image description",
+                "[Video description",
+                "[Audio description",
+                "[Document:",
+                "[Poll:",
+            )
+        )
         and reply_clean[:220] not in seen_texts
     ):
         target_name = (reply_to_name or "сообщение").strip()
@@ -240,7 +257,8 @@ async def process_buffered_messages(
         empty_label = "сообщение без текста" if is_group else "без текста"
         message_parts.append(f"[Message: ({empty_label})]")
 
-    max_description_chars = 1500
+    default_description_chars = 1500
+    document_description_chars = 12500
     media_items = [
         (message.get("media_kind", "image"), message["media_description"])
         for message in messages
@@ -249,13 +267,20 @@ async def process_buffered_messages(
     for kind, description in media_items[: runtime.max_media_items_in_context]:
         if kind == "video":
             tag = "Video description"
+            item_max_chars = default_description_chars
         elif kind == "audio":
             tag = "Audio description"
+            item_max_chars = default_description_chars
+        elif kind == "document":
+            tag = "Document"
+            item_max_chars = document_description_chars
+        elif kind == "poll":
+            tag = "Poll"
+            item_max_chars = default_description_chars
         else:
             tag = "Image description"
-        description = runtime.truncate_at_sentence(
-            description, max_description_chars
-        )
+            item_max_chars = default_description_chars
+        description = runtime.truncate_at_sentence(description, item_max_chars)
         message_parts.append(f"[{tag}: {escape_user_text(description)}]")
     if len(media_items) > runtime.max_media_items_in_context:
         overflow = len(media_items) - runtime.max_media_items_in_context
@@ -440,8 +465,27 @@ async def queue_message(
     buffer_key = f"{chat_id}_{user_id}"
 
     if not runtime.check_access_permissions(chat_id, user_id, is_group):
-        if not is_group and not is_other_bot:
-            await update.message.reply_text("Не разговариваю с незнакомцами.")
+        if not is_other_bot:
+            should_knock = not is_group
+            if is_group and runtime.on_unauthorized_human is not None:
+                try:
+                    if mention_text:
+                        should_knock, _ = runtime.is_bot_mentioned(
+                            update, context, mention_text
+                        )
+                    else:
+                        should_knock, _ = runtime.is_bot_mentioned(update, context)
+                except Exception:
+                    should_knock = False
+            if should_knock and runtime.on_unauthorized_human is not None:
+                try:
+                    await runtime.on_unauthorized_human(update, context)
+                except Exception as exc:
+                    logger.warning(
+                        "Не удалось отправить запрос доступа владельцу: %s", exc
+                    )
+            if not is_group:
+                await update.message.reply_text("Не разговариваю с незнакомцами.")
         return
 
     original_text = text or ""

@@ -33,6 +33,7 @@ from berangaria.core.decisions import (
     evaluate_decisions,
     noul_question,
 )
+from berangaria.core.http_pool import get_async_client, is_async_client_patched
 from berangaria.core.utils import strip_tiktok_urls_preserving_whitespace
 from berangaria.memory import store as memory_store
 
@@ -268,10 +269,21 @@ async def _deepseek_json(*, system: str, user: str, max_tokens: int) -> dict:
         "Content-Type": "application/json",
     }
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(DEEPSEEK_API_URL, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+        if is_async_client_patched(httpx):
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(
+                    DEEPSEEK_API_URL, json=payload, headers=headers
+                )
+        else:
+            client = get_async_client("deepseek")
+            response = await client.post(
+                DEEPSEEK_API_URL,
+                json=payload,
+                headers=headers,
+                timeout=30.0,
+            )
+        response.raise_for_status()
+        data = response.json()
     except Exception as exc:
         raise MemoryTransientError(f"DeepSeek недоступен: {exc}") from exc
     return _parse_json_response(data)

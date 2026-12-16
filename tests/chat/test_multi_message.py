@@ -533,3 +533,65 @@ def test_debounce_merge_preserves_multiple_distinct_replies_and_escapes_spoofed_
         "is_manual": True,
         "position": 4,
     }
+
+
+def test_debounce_document_uses_12500_char_cap_and_poll_renders_poll_tag(
+    monkeypatch, isolated_db
+):
+    long_doc_body = "a" * 8000
+    overlong_doc_body = "b" * 13000
+    overlong_img_body = "c" * 2000
+
+    entry = _flush_buffered_messages(
+        monkeypatch,
+        [
+            {
+                "text": "вот логи",
+                "telegram_text": "вот логи",
+                "timestamp": "12:15",
+                "media_kind": "document",
+                "media_description": long_doc_body,
+                "message_id": 501,
+                "created_at": 1700000100.0,
+                "author_kind": "User",
+            },
+            {
+                "text": "",
+                "telegram_text": "",
+                "timestamp": "12:15",
+                "media_kind": "document",
+                "media_description": overlong_doc_body,
+                "message_id": 502,
+                "created_at": 1700000101.0,
+                "author_kind": "User",
+            },
+            {
+                "text": "",
+                "telegram_text": "",
+                "timestamp": "12:15",
+                "media_kind": "image",
+                "media_description": overlong_img_body,
+                "message_id": 503,
+                "created_at": 1700000102.0,
+                "author_kind": "User",
+            },
+            {
+                "text": "",
+                "telegram_text": "",
+                "timestamp": "12:15",
+                "media_kind": "poll",
+                "media_description": '"Чай или кофе?" | Options: 1) Чай, 2) Кофе',
+                "message_id": 504,
+                "created_at": 1700000103.0,
+                "author_kind": "User",
+            },
+        ],
+    )
+
+    content = entry["content"]
+    assert f"[Document: {long_doc_body}]" in content
+    assert "[Document: " + ("b" * 12500) + "...]" in content
+    assert "b" * 12501 not in content
+    assert "[Image description: " + ("c" * 1500) + "...]" in content
+    assert "c" * 1501 not in content
+    assert '[Poll: "Чай или кофе?" | Options: 1) Чай, 2) Кофе]' in content

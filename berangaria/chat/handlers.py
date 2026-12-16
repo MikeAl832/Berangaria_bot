@@ -5,15 +5,21 @@ import time
 from functools import wraps
 
 import httpx
-from telegram import ReactionTypeEmoji, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReactionTypeEmoji,
+    Update,
+)
 from telegram.error import BadRequest, Conflict, NetworkError, TimedOut
 from telegram.ext import ContextTypes
 
 from berangaria.analytics import store as analytics_store
-from berangaria.chat import analytics_ui, media_handlers, message_queue
+from berangaria.chat import analytics_ui, health, media_handlers, message_queue
 from berangaria.chat.ambient_decision import decide_ambient_reply
 from berangaria.chat.llm_client import send_llm_request, summarize_history
 from berangaria.config import (
+    ADMIN_ALERT_CHAT_ID,
     ADMIN_MODE,
     ALLOWED_GROUPS,
     ALLOWED_USERS,
@@ -53,6 +59,7 @@ from berangaria.core.utils import (
     escape_user_text,
     get_video_duration,
     is_bot_mentioned,
+    next_summary_run,
     now_local,
     should_reply_randomly,
     strip_tiktok_urls,
@@ -60,6 +67,7 @@ from berangaria.core.utils import (
 from berangaria.media.vision import (
     VISION_FAILED_IMAGE,
     VISION_FAILED_VIDEO,
+    describe_document,
     describe_image_bytes,
     describe_images,
     describe_video,
@@ -78,6 +86,18 @@ logger = logging.getLogger(__name__)
 ALBUM_GATHER_SECONDS = 1.2
 _album_buffer = media_handlers.album_buffer
 _album_lock = media_handlers.album_lock
+
+KNOCK_PER_TARGET_COOLDOWN_SECONDS = 24 * 3600.0
+KNOCK_GLOBAL_WINDOW_SECONDS = 3600.0
+KNOCK_GLOBAL_MAX_PER_WINDOW = 10
+_knock_target_last_sent: dict[tuple[str, int], float] = {}
+_knock_global_timestamps: list[float] = []
+
+
+def reset_knock_throttle() -> None:
+    """Clear in-memory unauthorized-human knock rate-limit state (for tests)."""
+    _knock_target_last_sent.clear()
+    _knock_global_timestamps.clear()
 
 
 def _queue_runtime() -> message_queue.QueueRuntime:
@@ -101,6 +121,7 @@ def _queue_runtime() -> message_queue.QueueRuntime:
         send_llm_request=send_llm_request,
         process_buffered_messages=process_buffered_messages,
         decide_ambient_reply=decide_ambient_reply,
+        on_unauthorized_human=_notify_owner_knock,
     )
 
 
@@ -127,6 +148,7 @@ def _media_runtime() -> media_handlers.MediaRuntime:
         transcribe_audio=transcribe_audio,
         image_vision_provider=IMAGE_VISION_PROVIDER,
         sticker_vision_provider=STICKER_VISION_PROVIDER,
+        describe_document=describe_document,
     )
 
 
@@ -480,6 +502,21 @@ async def dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=keyboard)
 
 
+@owner_private_required
+async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Owner-only live runtime diagnostics report."""
+    try:
+        snapshot = await health.collect_health_snapshot(
+            next_summary_run=next_summary_run
+        )
+        text = analytics_ui.render_health_report(snapshot)
+    except Exception as exc:
+        logger.exception("❌ Не удалось собрать /health: %s", exc)
+        await update.message.reply_text("Диагностика временно недоступна.")
+        return
+    await update.message.reply_text(text)
+
+
 async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query is None:
@@ -492,7 +529,15 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     page, period = analytics_ui.parse_dashboard_callback(query.data or "")
     try:
-        text, keyboard = analytics_ui.render_dashboard(page, period)
+        if page == "system":
+            health_snapshot = await health.collect_health_snapshot(
+                next_summary_run=next_summary_run
+            )
+            text, keyboard = analytics_ui.render_dashboard(
+                page, period, health=health_snapshot
+            )
+        else:
+            text, keyboard = analytics_ui.render_dashboard(page, period)
     except Exception as exc:
         logger.exception("❌ Не удалось обновить /dashboard: %s", exc)
         await query.answer("Статистика временно недоступна", show_alert=True)
@@ -500,6 +545,330 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer()
     try:
         await query.edit_message_text(text=text, reply_markup=keyboard)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+def _parse_access_target_args(args: list[str] | None) -> tuple[str, int] | None:
+    """Parse ``[user|group] <id>`` arguments for ``/allow`` and ``/deny``."""
+    items = [str(item).strip() for item in (args or []) if str(item).strip()]
+    if len(items) == 1:
+        try:
+            target_id = int(items[0])
+        except ValueError:
+            return None
+        if target_id > 0:
+            return "user", target_id
+        if target_id < 0:
+            return "group", target_id
+        return None
+    if len(items) == 2:
+        kind = items[0].lower()
+        if kind not in {"user", "group"}:
+            return None
+        try:
+            target_id = int(items[1])
+        except ValueError:
+            return None
+        if kind == "user" and target_id <= 0:
+            return None
+        if kind == "group" and target_id >= 0:
+            return None
+        return kind, target_id
+    return None
+
+
+@owner_private_required
+async def access_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Display effective user/group allowlists and dynamic SQLite overrides."""
+    effective_users = sorted(
+        state.get_effective_allowed_users(ALLOWED_USERS, owner_id=OWNER_USER_ID)
+    )
+    effective_groups = sorted(state.get_effective_allowed_groups(ALLOWED_GROUPS))
+    overrides = state.get_allowlist_overrides()
+
+    def _fmt_ids(ids: list[int], *, mark_owner: bool = False) -> str:
+        if not ids:
+            return "нет"
+        parts = []
+        for item in ids:
+            if mark_owner and OWNER_USER_ID is not None and item == OWNER_USER_ID:
+                parts.append(f"{item} (owner)")
+            else:
+                parts.append(str(item))
+        return ", ".join(parts)
+
+    lines = [
+        "🔐 Списки доступа",
+        "",
+        f"Пользователи ({len(effective_users)}): {_fmt_ids(effective_users, mark_owner=True)}",
+        f"  +extra: {_fmt_ids(overrides['allowed_users_extra'])}",
+        f"  -revoked: {_fmt_ids(overrides['allowed_users_revoked'])}",
+        "",
+        f"Группы ({len(effective_groups)}): {_fmt_ids(effective_groups)}",
+        f"  +extra: {_fmt_ids(overrides['allowed_groups_extra'])}",
+        f"  -revoked: {_fmt_ids(overrides['allowed_groups_revoked'])}",
+        "",
+        "Управление:",
+        "/allow [user|group] <id> (или ответом на пересланное сообщение)",
+        "/deny [user|group] <id>",
+    ]
+    await update.message.reply_text("\n".join(lines))
+
+
+@owner_private_required
+async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Persistently grant access to a user/group by ID or replied forward."""
+    args = list(getattr(context, "args", None) or [])
+    if not args:
+        replied = getattr(update.message, "reply_to_message", None)
+        origin = getattr(replied, "forward_origin", None) if replied is not None else None
+        if origin is not None:
+            sender_user = getattr(origin, "sender_user", None)
+            sender_id = getattr(sender_user, "id", None) if sender_user is not None else None
+            if isinstance(sender_id, int) and not isinstance(sender_id, bool) and sender_id > 0:
+                if not state.allow_user(sender_id):
+                    await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+                    return
+                sender_name = escape_user_text(
+                    " ".join(str(getattr(sender_user, "first_name", None) or "").split())
+                )
+                suffix = f" ({sender_name})" if sender_name else ""
+                await update.message.reply_text(
+                    f"✅ Доступ выдан: пользователь {sender_id}{suffix}"
+                )
+                return
+            await update.message.reply_text(
+                "❌ Не удалось извлечь ID из пересланного сообщения "
+                "(возможно, отправитель скрыл аккаунт). Укажите ID вручную: /allow <id>"
+            )
+            return
+        await update.message.reply_text(
+            "Использование: /allow [user|group] <id> или ответьте /allow "
+            "на пересланное сообщение пользователя."
+        )
+        return
+
+    parsed = _parse_access_target_args(args)
+    if parsed is None:
+        await update.message.reply_text(
+            "Некорректные аргументы. Использование: /allow [user|group] <id>"
+        )
+        return
+
+    kind, target_id = parsed
+    saved = state.allow_user(target_id) if kind == "user" else state.allow_group(target_id)
+    if not saved:
+        await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+        return
+    label = "пользователь" if kind == "user" else "группа"
+    await update.message.reply_text(f"✅ Доступ выдан: {label} {target_id}")
+
+
+@owner_private_required
+async def deny_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Persistently revoke access from a user or group (never the owner)."""
+    args = list(getattr(context, "args", None) or [])
+    parsed = _parse_access_target_args(args)
+    if parsed is None:
+        await update.message.reply_text(
+            "Использование: /deny [user|group] <id>"
+        )
+        return
+
+    kind, target_id = parsed
+    if kind == "user" and OWNER_USER_ID is not None and target_id == OWNER_USER_ID:
+        await update.message.reply_text("❌ Нельзя отозвать доступ у владельца.")
+        return
+
+    saved = (
+        state.deny_user(target_id, owner_id=OWNER_USER_ID)
+        if kind == "user"
+        else state.deny_group(target_id)
+    )
+    if not saved:
+        await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+        return
+    label = "пользователь" if kind == "user" else "группа"
+    await update.message.reply_text(f"🚫 Доступ отозван: {label} {target_id}")
+
+
+async def _notify_owner_knock(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Send a rate-limited owner DM when an unauthorized human knocks."""
+    chat = getattr(update, "effective_chat", None)
+    user = getattr(update, "effective_user", None)
+    message = getattr(update, "message", None)
+    if chat is None or user is None:
+        return
+    if getattr(user, "is_bot", False):
+        return
+
+    destination = (
+        ADMIN_ALERT_CHAT_ID if ADMIN_ALERT_CHAT_ID is not None else OWNER_USER_ID
+    )
+    if destination is None:
+        return
+    bot = getattr(context, "bot", None)
+    if bot is None or getattr(bot, "send_message", None) is None:
+        return
+
+    is_group = getattr(chat, "type", None) in ["group", "supergroup"]
+    kind = "group" if is_group else "user"
+    target_id = int(chat.id if is_group else user.id)
+
+    now = time.time()
+    target_key = (kind, target_id)
+    last_sent = _knock_target_last_sent.get(target_key)
+    if (
+        last_sent is not None
+        and (now - last_sent) < KNOCK_PER_TARGET_COOLDOWN_SECONDS
+    ):
+        return
+
+    cutoff = now - KNOCK_GLOBAL_WINDOW_SECONDS
+    _knock_global_timestamps[:] = [ts for ts in _knock_global_timestamps if ts > cutoff]
+    if len(_knock_global_timestamps) >= KNOCK_GLOBAL_MAX_PER_WINDOW:
+        return
+
+    if len(_knock_target_last_sent) > 1000:
+        target_cutoff = now - KNOCK_PER_TARGET_COOLDOWN_SECONDS
+        for expired_key in [
+            k for k, ts in _knock_target_last_sent.items() if ts <= target_cutoff
+        ]:
+            _knock_target_last_sent.pop(expired_key, None)
+
+    _knock_target_last_sent[target_key] = now
+    _knock_global_timestamps.append(now)
+
+    first_name = " ".join(str(getattr(user, "first_name", None) or "").split())
+    last_name = " ".join(str(getattr(user, "last_name", None) or "").split())
+    full_name = " ".join(part for part in (first_name, last_name) if part) or "Без имени"
+    safe_user_name = escape_user_text(full_name)[:80]
+    raw_username = str(getattr(user, "username", None) or "").strip().lstrip("@")
+    username_part = f" (@{escape_user_text(raw_username)[:64]})" if raw_username else ""
+
+    raw_preview = ""
+    if message is not None:
+        raw_preview = (
+            getattr(message, "text", None) or getattr(message, "caption", None) or ""
+        )
+    clean_preview = " ".join(str(raw_preview).split())
+    if len(clean_preview) > 200:
+        clean_preview = clean_preview[:197] + "..."
+    safe_preview = escape_user_text(clean_preview) if clean_preview else "(без текста)"
+
+    if is_group:
+        raw_title = (
+            " ".join(str(getattr(chat, "title", None) or "").split()) or "Без названия"
+        )
+        safe_title = escape_user_text(raw_title)[:100]
+        text = (
+            "🚪 Запрос доступа (группа)\n"
+            f"Группа: {safe_title}\n"
+            f"Chat ID: {target_id}\n"
+            f"Позвал: {safe_user_name}{username_part} (ID: {user.id})\n"
+            f"Сообщение: {safe_preview}"
+        )
+    else:
+        text = (
+            "🚪 Запрос доступа (личка)\n"
+            f"Пользователь: {safe_user_name}{username_part}\n"
+            f"User ID: {target_id}\n"
+            f"Сообщение: {safe_preview}"
+        )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ Разрешить",
+                    callback_data=f"access:allow:{kind}:{target_id}",
+                ),
+                InlineKeyboardButton(
+                    "🚫 Игнорировать",
+                    callback_data=f"access:ignore:{kind}:{target_id}",
+                ),
+            ]
+        ]
+    )
+
+    try:
+        await asyncio.wait_for(
+            bot.send_message(
+                chat_id=destination,
+                text=text,
+                reply_markup=keyboard,
+            ),
+            timeout=8.0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Не удалось отправить запрос доступа владельцу (chat_id=%s): %s",
+            destination,
+            exc,
+        )
+
+
+async def access_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle inline Allow/Ignore buttons on owner access knock notifications."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = query.message
+    user_id = query.from_user.id if query.from_user is not None else None
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    chat_type = getattr(chat, "type", None)
+    in_owner_dm = chat_type == "private"
+    in_alert_chat = (
+        ADMIN_ALERT_CHAT_ID is not None and chat_id == ADMIN_ALERT_CHAT_ID
+    )
+    if (
+        OWNER_USER_ID is None
+        or user_id != OWNER_USER_ID
+        or not (in_owner_dm or in_alert_chat)
+    ):
+        await query.answer("Недоступно", show_alert=True)
+        return
+
+    parts = (query.data or "").split(":")
+    if len(parts) != 4 or parts[0] != "access":
+        await query.answer("Некорректные данные", show_alert=True)
+        return
+    action, kind, raw_target_id = parts[1], parts[2], parts[3]
+    if action not in {"allow", "ignore"} or kind not in {"user", "group"}:
+        await query.answer("Некорректные данные", show_alert=True)
+        return
+    try:
+        target_id = int(raw_target_id)
+    except ValueError:
+        await query.answer("Некорректные данные", show_alert=True)
+        return
+    if (kind == "user" and target_id <= 0) or (kind == "group" and target_id >= 0):
+        await query.answer("Некорректные данные", show_alert=True)
+        return
+
+    kind_label = "пользователь" if kind == "user" else "группа"
+    if action == "allow":
+        saved = (
+            state.allow_user(target_id)
+            if kind == "user"
+            else state.allow_group(target_id)
+        )
+        if not saved:
+            await query.answer("Не удалось сохранить доступ", show_alert=True)
+            return
+        await query.answer("Доступ выдан")
+        updated_text = f"✅ Доступ выдан: {kind_label} {target_id}"
+    else:
+        await query.answer("Игнорировано")
+        updated_text = f"🚫 Игнорировано: {kind_label} {target_id}"
+
+    try:
+        await query.edit_message_text(text=updated_text)
     except BadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             raise
@@ -589,12 +958,20 @@ async def process_buffered_messages(buffer_key: str, update: Update, context: Co
 
 
 def _check_access_permissions(chat_id: int, user_id: int, is_group: bool) -> bool:
-    """Проверяет права доступа к боту для пользователя/группы."""
+    """Проверяет права доступа к боту для пользователя/группы (config + dynamic SQLite)."""
     if OWNER_USER_ID is not None and user_id == OWNER_USER_ID:
         return True
-    if is_group and ALLOWED_GROUPS and chat_id not in ALLOWED_GROUPS:
-        return False
-    return not (not is_group and ALLOWED_USERS and user_id not in ALLOWED_USERS)
+    if is_group:
+        effective_groups = state.get_effective_allowed_groups(ALLOWED_GROUPS)
+        if ALLOWED_GROUPS or state.allowed_groups_extra:
+            return chat_id in effective_groups
+        return chat_id not in state.allowed_groups_revoked
+    effective_users = state.get_effective_allowed_users(
+        ALLOWED_USERS, owner_id=OWNER_USER_ID
+    )
+    if ALLOWED_USERS or state.allowed_users_extra:
+        return user_id in effective_users
+    return user_id not in state.allowed_users_revoked
 
 
 def _extract_forward_info(message) -> str | None:
@@ -1074,6 +1451,76 @@ async def handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _record_incoming_media_activity(update, context)
     await media_handlers.handle_voice(update, context, _media_runtime())
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    _record_incoming_media_activity(update, context)
+    await media_handlers.handle_document(update, context, _media_runtime())
+
+
+def _format_poll_description(poll) -> str:
+    """Format a Telegram Poll into escaped body text for a ``[Poll: ...]`` tag."""
+    raw_question = getattr(poll, "question", None) or ""
+    question = escape_user_text(" ".join(str(raw_question).split()))
+    raw_options = getattr(poll, "options", None) or ()
+    rendered_options: list[str] = []
+    for idx, option in enumerate(raw_options, 1):
+        raw_text = getattr(option, "text", None)
+        if raw_text is None and isinstance(option, str):
+            raw_text = option
+        opt_text = escape_user_text(" ".join(str(raw_text or "").split()))
+        if opt_text:
+            rendered_options.append(f"{idx}) {opt_text}")
+    options_part = ", ".join(rendered_options) if rendered_options else "(нет вариантов)"
+    parts = [f'"{question}"', f"Options: {options_part}"]
+    flags: list[str] = []
+    if getattr(poll, "type", None) == "quiz":
+        flags.append("quiz")
+    if getattr(poll, "is_anonymous", False):
+        flags.append("anonymous")
+    if getattr(poll, "allows_multiple_answers", False):
+        flags.append("multiple answers")
+    if flags:
+        parts.append(", ".join(flags))
+    return " | ".join(parts)
+
+
+async def handle_poll(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Passively record Telegram polls in history and ambient context (never memory)."""
+    msg = update.message
+    chat = update.effective_chat
+    user = update.effective_user
+    if msg is None or chat is None or user is None:
+        return
+    if user.id == context.bot.id:
+        return
+
+    poll = getattr(msg, "poll", None)
+    if poll is None:
+        return
+
+    chat_id = chat.id
+    user_id = user.id
+    is_group = chat.type in ["group", "supergroup"]
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        return
+
+    poll_description = _format_poll_description(poll)
+    chat_title = getattr(chat, "title", None) or "ЛС"
+    logger.info(
+        "📊 [cyan]Опрос[/] [[blue]%s | %s[/]] [cyan]%s[/]: %s",
+        chat_title,
+        chat_id,
+        user.first_name,
+        _log_message_preview(poll_description),
+    )
+    await queue_message(
+        update,
+        context,
+        text="",
+        media_description=poll_description,
+        media_kind="poll",
+    )
 
 
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):

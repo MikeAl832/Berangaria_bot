@@ -78,8 +78,21 @@ def init_schema() -> None:
         "cache_write_tokens INTEGER NOT NULL, "
         "completion_tokens INTEGER NOT NULL, "
         "total_tokens INTEGER NOT NULL, "
-        "cost_microusd INTEGER NOT NULL)"
+        "cost_microusd INTEGER NOT NULL, "
+        "call_kind TEXT NOT NULL DEFAULT 'chat')"
     )
+    usage_cols = {
+        str(col[1])
+        for col in (
+            state._db_execute("PRAGMA table_info(analytics_llm_usage)", fetch=True)
+            or []
+        )
+    }
+    if "call_kind" not in usage_cols:
+        state._db_execute(
+            "ALTER TABLE analytics_llm_usage "
+            "ADD COLUMN call_kind TEXT NOT NULL DEFAULT 'chat'"
+        )
     state._db_execute(
         "CREATE INDEX IF NOT EXISTS idx_analytics_usage_time "
         "ON analytics_llm_usage(occurred_at)"
@@ -184,16 +197,19 @@ def record_llm_usage(
     completion_tokens: int,
     total_tokens: int,
     cost_usd: float,
+    call_kind: str = "chat",
     occurred_at: float | None = None,
 ) -> bool:
     if not _ready():
         return False
     try:
+        normalized_kind = str(call_kind or "chat").strip() or "chat"
         state._db_execute(
             "INSERT INTO analytics_llm_usage "
             "(occurred_at, chat_id, chat_type, user_id, user_name, provider, model, "
             "prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens, "
-            "total_tokens, cost_microusd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "total_tokens, cost_microusd, call_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 float(occurred_at if occurred_at is not None else time.time()),
                 int(chat_id),
@@ -208,6 +224,7 @@ def record_llm_usage(
                 int(completion_tokens or 0),
                 int(total_tokens or 0),
                 max(0, round(float(cost_usd) * 1_000_000)),
+                normalized_kind,
             ),
         )
         return True
@@ -252,7 +269,9 @@ def _scope_params(period: str, chat_id: int | None) -> tuple[Any, ...]:
     return cutoff, cutoff, normalized_chat_id, normalized_chat_id
 
 
-def get_overview(period: str = "7d", *, chat_id: int | None = None) -> dict[str, int]:
+def get_overview(
+    period: str = "7d", *, chat_id: int | None = None
+) -> dict[str, int | float]:
     if not _ready():
         return {}
     scope_params = _scope_params(period, chat_id)
@@ -273,14 +292,18 @@ def get_overview(period: str = "7d", *, chat_id: int | None = None) -> dict[str,
     usage_rows = state._db_execute(
         "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
         "COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(completion_tokens), 0), "
-        "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_microusd), 0) "
+        "COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_microusd), 0), "
+        "COALESCE(SUM(CASE WHEN call_kind = 'summary' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN call_kind = 'summary' THEN cost_microusd ELSE 0 END), 0) "
         "FROM analytics_llm_usage "
         "WHERE (? IS NULL OR occurred_at >= ?) AND (? IS NULL OR chat_id = ?)",
         scope_params,
         fetch=True,
     )
     events = (event_rows or [(0, 0, 0, 0, 0)])[0]
-    usage = (usage_rows or [(0, 0, 0, 0, 0, 0)])[0]
+    usage = (usage_rows or [(0, 0, 0, 0, 0, 0, 0, 0)])[0]
+    summary_calls = int(usage[6])
+    summary_cost_microusd = int(usage[7])
     return {
         "messages": int(events[0]),
         "active_users": int(events[1]),
@@ -293,7 +316,74 @@ def get_overview(period: str = "7d", *, chat_id: int | None = None) -> dict[str,
         "completion_tokens": int(usage[3]),
         "total_tokens": int(usage[4]),
         "cost_microusd": int(usage[5]),
+        "summary_calls": summary_calls,
+        "summary_cost_microusd": summary_cost_microusd,
+        "summary_cost_usd": summary_cost_microusd / 1_000_000,
     }
+
+
+def get_top_chats(
+    since: float | None = None,
+    limit: int = 8,
+    *,
+    period: str | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate LLM usage and cost per chat, sorted by highest cost."""
+    if not _ready():
+        return []
+    cutoff = float(since) if since is not None else (_cutoff(period) if period is not None else None)
+    params = (cutoff, cutoff, max(1, int(limit)))
+    rows = state._db_execute(
+        "SELECT "
+        "chat_id, "
+        "COALESCE(MAX(CASE WHEN chat_type NOT IN ('', 'unknown') THEN chat_type END), MAX(chat_type), 'unknown'), "
+        "COALESCE(MAX(CASE WHEN chat_type = 'private' AND call_kind = 'chat' THEN user_name END), ''), "
+        "COUNT(*), "
+        "COALESCE(SUM(CASE WHEN call_kind != 'summary' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN call_kind = 'summary' THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(prompt_tokens), 0), "
+        "COALESCE(SUM(cached_tokens), 0), "
+        "COALESCE(SUM(total_tokens), 0), "
+        "COALESCE(SUM(cost_microusd), 0), "
+        "COALESCE(SUM(CASE WHEN call_kind = 'summary' THEN cost_microusd ELSE 0 END), 0) "
+        "FROM analytics_llm_usage "
+        "WHERE (? IS NULL OR occurred_at >= ?) "
+        "GROUP BY chat_id "
+        "ORDER BY SUM(cost_microusd) DESC, COUNT(*) DESC, chat_id ASC "
+        "LIMIT ?",
+        params,
+        fetch=True,
+    )
+    results: list[dict[str, Any]] = []
+    for row in rows or []:
+        prompt_tokens = int(row[6])
+        cached_tokens = int(row[7])
+        cost_microusd = int(row[9])
+        summary_cost_microusd = int(row[10])
+        cache_hit_rate = (
+            min(1.0, max(0.0, cached_tokens / prompt_tokens))
+            if prompt_tokens > 0
+            else 0.0
+        )
+        results.append(
+            {
+                "chat_id": int(row[0]),
+                "chat_type": str(row[1] or "unknown"),
+                "user_name": str(row[2] or ""),
+                "calls": int(row[3]),
+                "chat_calls": int(row[4]),
+                "summary_calls": int(row[5]),
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "total_tokens": int(row[8]),
+                "cost_microusd": cost_microusd,
+                "cost_usd": cost_microusd / 1_000_000,
+                "summary_cost_microusd": summary_cost_microusd,
+                "summary_cost_usd": summary_cost_microusd / 1_000_000,
+                "cache_hit_rate": cache_hit_rate,
+            }
+        )
+    return results
 
 
 def _top_event_users(
@@ -348,6 +438,7 @@ def get_leaderboards(
         "SELECT user_id, MAX(user_name), SUM(cost_microusd) "
         "FROM analytics_llm_usage "
         "WHERE (? IS NULL OR occurred_at >= ?) AND (? IS NULL OR chat_id = ?) "
+        "AND call_kind = 'chat' "
         "GROUP BY user_id ORDER BY SUM(cost_microusd) DESC, user_id ASC LIMIT ?",
         usage_params,
         fetch=True,

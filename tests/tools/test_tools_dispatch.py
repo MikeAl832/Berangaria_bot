@@ -8,6 +8,7 @@ import asyncio
 import json
 
 import pytest
+from telegram.error import BadRequest
 
 from berangaria.analytics import store as analytics_store
 from berangaria.tools import dispatch as tool_handlers
@@ -82,13 +83,23 @@ class FakeMessage:
 
 
 class FakeEffChat:
-    id = 555
+    def __init__(self, chat_type=None, chat_id=555):
+        self.id = chat_id
+        if chat_type is not None:
+            self.type = chat_type
 
 
 class FakeUpdate:
-    def __init__(self, mid=1):
+    def __init__(self, mid=1, *, chat_type=None, chat_id=555):
         self.message = FakeMessage(mid=mid)
-        self.effective_chat = FakeEffChat()
+        self.effective_chat = FakeEffChat(chat_type=chat_type, chat_id=chat_id)
+
+
+@pytest.fixture(autouse=True)
+def _reset_recent_sticker_lru():
+    tool_handlers.reset_recent_stickers()
+    yield
+    tool_handlers.reset_recent_stickers()
 
 
 class FakeBot:
@@ -278,7 +289,11 @@ def test_handle_send_sticker_searches_and_sends(monkeypatch):
             {"file_id": "f2", "description": "other", "emotion": "irony", "score": 0.4},
         ],
     )
-    monkeypatch.setattr(tool_handlers.random, "choice", lambda seq: seq[0])
+    monkeypatch.setattr(
+        tool_handlers.stickers_store,
+        "select_sticker_candidate",
+        lambda seq, **kw: seq[0],
+    )
     actions = FakeActionHeartbeat()
     turn = ToolTurn(chat_actions=actions)
     ctx, payload = FakeContext(), []
@@ -356,6 +371,336 @@ def test_handle_send_sticker_mutex_with_pending_messages(monkeypatch):
     )
     assert turn.sticker_sent is False
     assert "текстовый ответ" in payload[-1]["content"]
+
+
+def test_handle_send_sticker_targets_explicit_sid_and_records_on_sid(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "f1", "description": "ухмылка", "emotion": "ирония", "score": 0.7}],
+    )
+    turn = ToolTurn()
+    ctx, payload = FakeContext(), []
+    asyncio.run(
+        handle_send_sticker(
+            turn,
+            payload,
+            FakeUpdate(mid=10),
+            ctx,
+            TC,
+            {"query": "ирония", "id": 2},
+            sid_to_mid={2: 42},
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.sticker_target_mid == 42
+    assert turn.stickers_made == [{"desc": "ухмылка", "emotion": "ирония", "on_sid": 2}]
+    assert ctx.bot.stickers[0]["reply_to_message_id"] == 42
+    assert ctx.bot.stickers[0]["allow_sending_without_reply"] is True
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [{}, {"id": 999}, {"id": True}, {"id": False}, {"id": 2.5}, {"id": "²"}, {"id": "abc"}],
+)
+def test_handle_send_sticker_group_mentioned_auto_replies_when_id_omitted_or_invalid(
+    monkeypatch, extra_args
+):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "f1", "description": "ржу", "emotion": "смех", "score": 0.8}],
+    )
+    turn = ToolTurn(mentioned=True, is_group=True)
+    ctx, payload = FakeContext(), []
+    asyncio.run(
+        handle_send_sticker(
+            turn,
+            payload,
+            FakeUpdate(mid=77, chat_type="supergroup"),
+            ctx,
+            TC,
+            {"query": "смех", **extra_args},
+            sid_to_mid={5: 77},
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.sticker_target_mid == 77
+    assert ctx.bot.stickers[0]["reply_to_message_id"] == 77
+    assert ctx.bot.stickers[0]["allow_sending_without_reply"] is True
+    assert turn.stickers_made == [{"desc": "ржу", "emotion": "смех", "on_sid": 5}]
+
+
+@pytest.mark.parametrize(
+    ("chat_type", "mentioned", "raw_id"),
+    [
+        ("private", True, None),
+        ("private", True, 999),
+        ("private", True, True),
+        ("supergroup", False, None),
+        ("supergroup", False, 999),
+        ("supergroup", False, True),
+    ],
+)
+def test_handle_send_sticker_dm_or_ambient_group_unknown_or_bool_id_stays_untargeted(
+    monkeypatch, chat_type, mentioned, raw_id
+):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "f1", "description": "ок", "emotion": "ок", "score": 0.6}],
+    )
+    turn = ToolTurn(mentioned=mentioned, is_group=chat_type in ("group", "supergroup"))
+    ctx, payload = FakeContext(), []
+    args = {"query": "ок"}
+    if raw_id is not None:
+        args["id"] = raw_id
+    asyncio.run(
+        handle_send_sticker(
+            turn,
+            payload,
+            FakeUpdate(mid=77, chat_type=chat_type),
+            ctx,
+            TC,
+            args,
+            sid_to_mid={1: 10},
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.sticker_target_mid is None
+    assert "reply_to_message_id" not in ctx.bot.stickers[0]
+    assert "allow_sending_without_reply" not in ctx.bot.stickers[0]
+    assert turn.stickers_made == [{"desc": "ок", "emotion": "ок"}]
+
+
+def test_handle_send_sticker_retries_without_reply_when_target_message_deleted(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "f1", "description": "ой", "emotion": "шок", "score": 0.9}],
+    )
+
+    class FlakyStickerBot(FakeBot):
+        async def send_sticker(self, **kw):
+            self.stickers.append(dict(kw))
+            if len(self.stickers) == 1:
+                raise BadRequest("Message to be replied not found")
+
+    turn = ToolTurn(mentioned=True, is_group=True)
+    ctx = FakeContext()
+    ctx.bot = FlakyStickerBot()
+    payload = []
+    asyncio.run(
+        handle_send_sticker(
+            turn,
+            payload,
+            FakeUpdate(mid=77, chat_type="supergroup"),
+            ctx,
+            TC,
+            {"query": "шок", "id": 2},
+            sid_to_mid={2: 42},
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.sticker_target_mid is None
+    assert len(ctx.bot.stickers) == 2
+    assert ctx.bot.stickers[0]["reply_to_message_id"] == 42
+    assert "reply_to_message_id" not in ctx.bot.stickers[1]
+    assert "allow_sending_without_reply" not in ctx.bot.stickers[1]
+    assert turn.stickers_made == [{"desc": "ой", "emotion": "шок"}]
+
+
+def test_handle_send_sticker_other_bad_request_does_not_retry(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "bad", "description": "ой", "emotion": "шок", "score": 0.9}],
+    )
+
+    class FailingStickerBot(FakeBot):
+        async def send_sticker(self, **kw):
+            self.stickers.append(dict(kw))
+            raise BadRequest("Wrong remote file identifier specified")
+
+    turn = ToolTurn()
+    ctx = FakeContext()
+    ctx.bot = FailingStickerBot()
+    payload = []
+    asyncio.run(
+        handle_send_sticker(
+            turn,
+            payload,
+            FakeUpdate(mid=77),
+            ctx,
+            TC,
+            {"query": "шок", "id": 2},
+            sid_to_mid={2: 42},
+        )
+    )
+    assert turn.sticker_sent is False
+    assert len(ctx.bot.stickers) == 1
+    assert "не удалось" in payload[-1]["content"]
+    assert 555 not in tool_handlers._RECENT_STICKER_IDS
+
+
+def test_handle_send_sticker_includes_text_on_sticker_in_turn_and_tool_result(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [
+            {
+                "file_id": "f-text",
+                "description": "Омар Си машет рукой",
+                "emotion": "отказ",
+                "text_on_sticker": "не чето не хочу пока",
+                "score": 0.91,
+            }
+        ],
+    )
+    turn = ToolTurn()
+    ctx, payload = FakeContext(), []
+    asyncio.run(
+        handle_send_sticker(
+            turn, payload, FakeUpdate(chat_id=701), ctx, TC, {"query": "отказ"}
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.stickers_made == [
+        {
+            "desc": "Омар Си машет рукой",
+            "emotion": "отказ",
+            "text_on_sticker": "не чето не хочу пока",
+        }
+    ]
+    assert "не чето не хочу пока" in payload[-1]["content"]
+    assert "Стикер отправлен" in payload[-1]["content"]
+    assert list(tool_handlers._RECENT_STICKER_IDS[701]) == ["f-text"]
+
+
+def test_handle_send_sticker_omits_empty_text_on_sticker(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [
+            {
+                "file_id": "f-notext",
+                "description": "ухмылка",
+                "emotion": "ирония",
+                "text_on_sticker": "   ",
+                "score": 0.85,
+            }
+        ],
+    )
+    turn = ToolTurn()
+    ctx, payload = FakeContext(), []
+    asyncio.run(
+        handle_send_sticker(
+            turn, payload, FakeUpdate(chat_id=702), ctx, TC, {"query": "ирония"}
+        )
+    )
+    assert turn.sticker_sent is True
+    assert turn.stickers_made == [{"desc": "ухмылка", "emotion": "ирония"}]
+    assert "надпись на стикере" not in payload[-1]["content"]
+
+
+def test_handle_send_sticker_per_chat_anti_repeat_cooldown_and_isolation(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    candidates = [
+        {"file_id": "top-fid", "description": "топ", "emotion": "смех", "score": 0.99},
+        {"file_id": "alt-fid", "description": "альт", "emotion": "смех", "score": 0.40},
+    ]
+    monkeypatch.setattr(tool_handlers, "search_stickers", lambda q, n=None: list(candidates))
+
+    # First send in chat 101 picks the dominant 0.99 candidate.
+    ctx1 = FakeContext()
+    asyncio.run(
+        handle_send_sticker(
+            ToolTurn(), [], FakeUpdate(chat_id=101), ctx1, TC, {"query": "смех"}
+        )
+    )
+    assert ctx1.bot.stickers[0]["sticker"] == "top-fid"
+
+    # Second send in chat 101 must avoid recently used 'top-fid' and pick 'alt-fid'.
+    ctx2 = FakeContext()
+    asyncio.run(
+        handle_send_sticker(
+            ToolTurn(), [], FakeUpdate(chat_id=101), ctx2, TC, {"query": "смех"}
+        )
+    )
+    assert ctx2.bot.stickers[0]["sticker"] == "alt-fid"
+
+    # Separate chat 202 has its own cooldown and still gets the 0.99 top match.
+    ctx3 = FakeContext()
+    asyncio.run(
+        handle_send_sticker(
+            ToolTurn(), [], FakeUpdate(chat_id=202), ctx3, TC, {"query": "смех"}
+        )
+    )
+    assert ctx3.bot.stickers[0]["sticker"] == "top-fid"
+
+
+def test_recent_sticker_lru_enforces_maxlen_and_chat_cap(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "_RECENT_STICKER_MAX_CHATS", 3)
+
+    for i in range(15):
+        tool_handlers._record_recent_sticker_id(10, f"stk-{i}")
+    assert len(tool_handlers._RECENT_STICKER_IDS[10]) == 12
+    assert list(tool_handlers._RECENT_STICKER_IDS[10]) == [f"stk-{i}" for i in range(3, 15)]
+
+    # Adding chats 20, 30, 40 evicts least-recently-used chat 10 when cap is 3.
+    tool_handlers._record_recent_sticker_id(20, "a")
+    tool_handlers._record_recent_sticker_id(30, "b")
+    # Touch chat 10 so chat 20 becomes the LRU instead of chat 10.
+    assert tool_handlers._get_recent_sticker_ids(10)[-1] == "stk-14"
+    tool_handlers._record_recent_sticker_id(40, "c")
+
+    assert list(tool_handlers._RECENT_STICKER_IDS.keys()) == [30, 10, 40]
+    assert 20 not in tool_handlers._RECENT_STICKER_IDS
+
+    tool_handlers.reset_recent_stickers(10)
+    assert 10 not in tool_handlers._RECENT_STICKER_IDS
+    assert 30 in tool_handlers._RECENT_STICKER_IDS
+
+    tool_handlers.reset_recent_stickers()
+    assert len(tool_handlers._RECENT_STICKER_IDS) == 0
+
+
+def test_handle_send_sticker_all_below_threshold_treated_as_miss(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(tool_handlers, "STICKER_SEND_MAX_PER_TURN", 2)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [
+            {"file_id": "weak", "description": "слабый", "emotion": "ок", "score": 0.10}
+        ],
+    )
+    turn = ToolTurn()
+    ctx, payload = FakeContext(), []
+    asyncio.run(
+        handle_send_sticker(
+            turn, payload, FakeUpdate(chat_id=703), ctx, TC, {"query": "редкость"}
+        )
+    )
+    assert turn.sticker_sent is False
+    assert ctx.bot.stickers == []
+    assert "ничего не нашлось" in payload[-1]["content"]
+    assert "осталось попыток" in payload[-1]["content"]
 
 
 def test_dispatch_legacy_find_stickers_redirects():
@@ -607,7 +952,8 @@ def test_handle_read_url_times_out_cleanly_into_tool_error(monkeypatch):
     assert "превышено время ожидания" in payload[0]["content"]
 
 
-def test_combined_web_budget_refuses_network_and_hides_both_tools(monkeypatch):
+def test_combined_web_budget_refuses_network_and_keeps_tools_static(monkeypatch):
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
     monkeypatch.setattr(tool_handlers, "WEB_SEARCH_MAX_PER_TURN", 2)
     monkeypatch.setattr(tool_handlers, "READ_URL_MAX_PER_TURN", 4)
     monkeypatch.setattr(tool_handlers, "WEB_TOOL_MAX_PER_TURN", 2)
@@ -622,26 +968,58 @@ def test_combined_web_budget_refuses_network_and_hides_both_tools(monkeypatch):
     turn = ToolTurn()
     payload = []
     update = FakeUpdate()
+    tools = [
+        {"function": {"name": "web_search"}},
+        {"function": {"name": "read_url"}},
+        {"function": {"name": "send_messages"}},
+    ]
+    before = available_tools_for_turn(turn, tools)
 
     asyncio.run(handle_web_search(turn, payload, update, TC, {"query": "one"}))
     asyncio.run(tool_handlers.handle_read_url(
         turn, payload, update, TC, {"url": "https://e.com"}
     ))
     asyncio.run(handle_web_search(turn, payload, update, TC, {"query": "overflow"}))
+    asyncio.run(tool_handlers.handle_read_url(
+        turn, payload, update, TC, {"url": "https://e.com/overflow"}
+    ))
 
     assert search_calls["n"] == 1
     assert read_calls["n"] == 1
     assert turn.web_tool_calls == 2
+    assert "Больше не вызывай web_search/read_url" in payload[-2]["content"]
     assert "Больше не вызывай web_search/read_url" in payload[-1]["content"]
 
+    after = available_tools_for_turn(turn, tools)
+    assert after == before
+    assert [tool["function"]["name"] for tool in after] == [
+        "web_search",
+        "read_url",
+        "send_messages",
+    ]
+
+
+def test_available_tools_for_turn_stays_static_across_web_caps_and_respects_sticker_config(
+    monkeypatch,
+):
     tools = [
         {"function": {"name": "web_search"}},
         {"function": {"name": "read_url"}},
+        {"function": {"name": "send_sticker"}},
         {"function": {"name": "send_messages"}},
     ]
-    available = available_tools_for_turn(turn, tools)
-    assert [(tool["function"]["name"]) for tool in available] == ["send_messages"]
-    assert len(tools) == 3
+    turn = ToolTurn()
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", False)
+    initial = available_tools_for_turn(turn, tools)
+    assert [t["function"]["name"] for t in initial] == [
+        "web_search",
+        "read_url",
+        "send_messages",
+    ]
+    turn.web_search_calls = tool_handlers.WEB_SEARCH_MAX_PER_TURN
+    turn.read_url_calls = tool_handlers.READ_URL_MAX_PER_TURN
+    assert available_tools_for_turn(turn, tools) == initial
+    assert len(tools) == 4
 
 
 def test_handle_web_search_rate_limit_is_not_a_miss(monkeypatch):

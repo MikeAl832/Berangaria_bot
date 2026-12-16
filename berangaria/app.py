@@ -23,7 +23,13 @@ setup_logging(
     backup_count=LOG_BACKUP_COUNT,
 )
 
-from telegram import Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -39,21 +45,23 @@ from berangaria.config import (
     MAX_REPLY_TOKENS, VISION_MODE, IMAGE_VISION_PROVIDER, GEMINI_MODEL,
     MEMORY_FLUSH_INTERVAL_SECONDS, MEMORY_WAITING_MAX_AGE_SECONDS,
     MEMORY_SOURCE_RETENTION_SECONDS,
+    OWNER_USER_ID,
     SUMMARY_HOURS, SUMMARY_INTERVAL, SUMMARY_MIN_EXTRA, SUMMARY_QUIET_SECONDS,
     TIMEZONE_NAME,
     STREAMING_ENABLED, MODEL, CHAT_API_URL,
 )
-from berangaria.core import state
-from berangaria.core import polling_diagnostics
-from berangaria.core import alerts
+from berangaria.core import alerts, http_pool, polling_diagnostics, state
 from berangaria.core.httpcore_patch import install_httpcore_tunnel_cleanup
 from berangaria.memory import store as memory_store
 from berangaria.chat.handlers import (
     start, clear, stats, ping, top, dashboard, dashboard_callback,
+    health_command, access_command, allow_command, deny_command, access_callback,
     random_chance, summarize_command,
     handle_message, handle_media, handle_video, handle_sticker, handle_voice,
+    handle_document, handle_poll,
     handle_edited_message, handle_chat_event, handle_message_reaction, error_handler
 )
+from berangaria.chat.sticker_commands import addpack_command, steal_command
 from berangaria.core.utils import now_local, next_summary_run
 
 logger = logging.getLogger(__name__)
@@ -69,6 +77,71 @@ async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+_PRIVATE_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("start", "О боте и командах"),
+    BotCommand("clear", "Очистить историю диалога"),
+    BotCommand("stats", "Статистика контекста"),
+    BotCommand("summarize", "Сжать историю диалога"),
+    BotCommand("ping", "Проверка живости"),
+)
+
+_GROUP_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("start", "О боте и командах"),
+    BotCommand("clear", "Очистить историю чата"),
+    BotCommand("stats", "Статистика контекста"),
+    BotCommand("random", "Шанс случайных ответов (0–100)"),
+    BotCommand("summarize", "Сжать историю диалога"),
+    BotCommand("top", "Лидерборд активности чата"),
+    BotCommand("ping", "Проверка живости"),
+)
+
+_OWNER_EXTRA_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("dashboard", "Панель владельца и аналитика"),
+    BotCommand("health", "Диагностика системы"),
+    BotCommand("access", "Списки доступа"),
+    BotCommand("allow", "Выдать доступ по ID или пересылке"),
+    BotCommand("deny", "Отозвать доступ по ID"),
+    BotCommand("steal", "Добавить стикер в базу (ответом)"),
+    BotCommand("addpack", "Добавить стикерпак в базу"),
+)
+
+
+async def _register_bot_commands(bot) -> None:
+    """Best-effort registration of scoped Telegram `/` menus."""
+    if bot is None or getattr(bot, "set_my_commands", None) is None:
+        return
+    # Avoid live HTTP calls against uninitialized ExtBot instances in offline tests
+    # unless set_my_commands was explicitly patched on the instance.
+    if (
+        getattr(bot, "_bot_initialized", True) is False
+        and "set_my_commands" not in getattr(bot, "__dict__", {})
+    ):
+        return
+
+    scopes: list[tuple[str, list[BotCommand], object]] = [
+        ("private", list(_PRIVATE_BOT_COMMANDS), BotCommandScopeAllPrivateChats()),
+        ("group", list(_GROUP_BOT_COMMANDS), BotCommandScopeAllGroupChats()),
+    ]
+    if OWNER_USER_ID:
+        scopes.append(
+            (
+                "owner",
+                list(_PRIVATE_BOT_COMMANDS) + list(_OWNER_EXTRA_BOT_COMMANDS),
+                BotCommandScopeChat(chat_id=OWNER_USER_ID),
+            )
+        )
+
+    for scope_name, commands, scope in scopes:
+        try:
+            await bot.set_my_commands(commands, scope=scope)
+        except Exception as exc:
+            logger.warning(
+                "⚠️ Не удалось зарегистрировать меню команд (%s): %s",
+                scope_name,
+                exc,
+            )
+
+
 async def _telegram_post_init(application: Application) -> None:
     """Emit readiness only after PTB has initialized the Telegram bot."""
     logger.info("✅ [bright_green]Бот запущен![/]")
@@ -79,13 +152,16 @@ async def _telegram_post_init(application: Application) -> None:
     polling_diagnostics.mark_started(bot_id=bot_id)
     if bot is not None:
         polling_diagnostics.install_get_updates_probe(bot)
+        await _register_bot_commands(bot)
 
 
 async def _telegram_post_stop(application: Application) -> None:
-    """Cancel background tasks after PTB stops polling and before ``bot.shutdown()``."""
+    """Cancel background tasks and close HTTP pools before ``bot.shutdown()``."""
     tasks = application.bot_data.pop(_BACKGROUND_TASKS_KEY, None)
     if tasks:
         await _cancel_background_tasks(list(tasks))
+    await http_pool.close_all_async_clients()
+    http_pool.close_all_sync_clients()
 
 
 async def _summarize_scheduled_keys(keys: list[str]) -> tuple[int, list[str]]:
@@ -202,25 +278,29 @@ async def sync_stickers_on_start():
     )
     if not (STICKER_ENABLED and STICKER_AUTO_SYNC):
         return
-    if not os.path.exists(STICKER_SYNC_FILE):
+    learned_records = await asyncio.to_thread(state.list_learned_stickers)
+    has_sync_file = os.path.exists(STICKER_SYNC_FILE)
+    if not has_sync_file and not learned_records:
         logger.warning(f"🎨 [yellow]Файл стикеров '{STICKER_SYNC_FILE}' не найден — синк пропущен[/]")
         return
+    sync_path = STICKER_SYNC_FILE if has_sync_file else None
     try:
         from berangaria.stickers.store import sync_from_file, get_applied_version, set_applied_version
         applied = get_applied_version()
         if applied < STICKER_INDEX_VERSION:
             # Format migration: wipe orphans from older packs, re-embed the whole
-            # catalogue. Version marker is written only after success.
+            # catalogue + learned stickers. Version marker is written only after success.
             logger.info(
                 f"🎨 [cyan]Миграция индекса стикеров: формат v{applied} → v{STICKER_INDEX_VERSION}, "
                 f"полная перезапись коллекции (один раз)...[/]"
             )
             res = await asyncio.to_thread(
                 lambda: sync_from_file(
-                    STICKER_SYNC_FILE,
+                    sync_path,
                     limit=None,
                     force_all=True,
                     recreate=True,
+                    extra_records=learned_records,
                 )
             )
             set_applied_version(STICKER_INDEX_VERSION)
@@ -231,7 +311,13 @@ async def sync_stickers_on_start():
         else:
             limit = STICKER_SYNC_MAX_PER_START or None
             logger.info(f"🎨 [cyan]Синхронизация стикеров из '{STICKER_SYNC_FILE}'...[/]")
-            res = await asyncio.to_thread(lambda: sync_from_file(STICKER_SYNC_FILE, limit=limit))
+            res = await asyncio.to_thread(
+                lambda: sync_from_file(
+                    sync_path,
+                    limit=limit,
+                    extra_records=learned_records,
+                )
+            )
             if res["added"]:
                 logger.info(f"🎨 [green]Стикеры: добавлено {res['added']}, всего в коллекции {res['total']}[/]")
             else:
@@ -347,9 +433,16 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("top", top))
     app.add_handler(CommandHandler("dashboard", dashboard))
+    app.add_handler(CommandHandler("health", health_command))
+    app.add_handler(CommandHandler("access", access_command))
+    app.add_handler(CommandHandler("allow", allow_command))
+    app.add_handler(CommandHandler("deny", deny_command))
+    app.add_handler(CommandHandler("steal", steal_command))
+    app.add_handler(CommandHandler("addpack", addpack_command))
     app.add_handler(CommandHandler("random", random_chance))
     app.add_handler(CommandHandler("summarize", summarize_command))
     app.add_handler(CallbackQueryHandler(dashboard_callback, pattern=r"^dashboard:"))
+    app.add_handler(CallbackQueryHandler(access_callback, pattern=r"^access:"))
 
     # Правки сообщений: ловим раньше основных хендлеров, чтобы обновить текст в буфере,
     # пока сообщение ещё не ушло в DeepSeek (фильтр матчит только edited_message)
@@ -360,7 +453,7 @@ def register_handlers(app: Application) -> None:
     # Текстовые сообщения
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # Медиа
+    # Медиа (animations идут раньше Document.ALL, чтобы GIF не попадали в handle_document)
     app.add_handler(MessageHandler(filters.PHOTO, handle_media))
     app.add_handler(MessageHandler(
         filters.VIDEO | filters.VIDEO_NOTE | filters.ANIMATION,
@@ -368,6 +461,8 @@ def register_handlers(app: Application) -> None:
     ))
     app.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.POLL, handle_poll))
 
     # Служебные события группы: смена названия / фото / удаление фото.
     # block=False — см. комментарий к реакциям ниже.
@@ -429,7 +524,8 @@ def main():
             f"video/audio=[cyan]Gemini[/] ([magenta]{GEMINI_MODEL}[/])"
         )
     logger.info(
-        "🔧 Команды: /start, /clear, /stats, /ping, /top, /dashboard, /random X, /summarize"
+        "🔧 Команды: /start, /clear, /stats, /ping, /top, /dashboard, /health, "
+        "/access, /allow, /deny, /steal, /addpack, /random X, /summarize"
     )
     hours_label = ", ".join(f"{h:02d}:00" for h in SUMMARY_HOURS)
     logger.info(f"🕒 Часовой пояс: [yellow]{TIMEZONE_NAME}[/]")
@@ -440,7 +536,7 @@ def main():
     sticker_sync_task = loop.create_task(sync_stickers_on_start())
     memory_flush_task = loop.create_task(periodic_memory_flush(app.bot))
     polling_heartbeat_task = loop.create_task(
-        polling_diagnostics.polling_heartbeat_loop()
+        polling_diagnostics.polling_heartbeat_loop(bot=app.bot)
     )
     background_tasks = [
         summarization_task,
@@ -508,6 +604,15 @@ def main():
             )
         except Exception as e:
             logger.error(f"❌ Ошибка финального сохранения памяти: {e}")
+        try:
+            if not loop.is_closed():
+                loop.run_until_complete(http_pool.close_all_async_clients())
+        except Exception as e:
+            logger.debug("Не удалось закрыть async HTTP-пулы при остановке: %s", e)
+        try:
+            http_pool.close_all_sync_clients()
+        except Exception as e:
+            logger.debug("Не удалось закрыть sync HTTP-пулы при остановке: %s", e)
         logger.info("👋 [green]Бот остановлен[/]")
 
 if __name__ == '__main__':

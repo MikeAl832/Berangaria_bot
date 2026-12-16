@@ -241,3 +241,87 @@ def test_html_expansion_uses_one_plain_bubble_at_size_boundary():
     runtime.context.bot.send_message.assert_awaited_once_with(
         chat_id=100, text=text, reply_to_message_id=42, allow_sending_without_reply=True
     )
+
+
+def test_quoted_bubble_uses_reply_parameters_while_others_stay_plain():
+    runtime = _runtime()
+    messages = [
+        OutgoingMessage("**Alice.**", 42, 2, quote="важные слова", quote_position=3),
+        OutgoingMessage("Bob.", 43, 3),
+        OutgoingMessage("General"),
+    ]
+
+    receipts = asyncio.run(deliver_addressed(messages, None, runtime))
+
+    assert receipts == [
+        DeliveredMessage("**Alice.**", 701, 42, 2),
+        DeliveredMessage("Bob.", 702, 43, 3),
+        DeliveredMessage("General", 703, None, None),
+    ]
+    calls = [call.kwargs for call in runtime.context.bot.send_message.call_args_list]
+    assert "reply_to_message_id" not in calls[0]
+    assert calls[0]["parse_mode"] == "HTML"
+    assert calls[0]["reply_parameters"].message_id == 42
+    assert calls[0]["reply_parameters"].allow_sending_without_reply is True
+    assert calls[0]["reply_parameters"].quote == "важные слова"
+    assert calls[0]["reply_parameters"].quote_position == 3
+
+    assert "reply_parameters" not in calls[1]
+    assert calls[1]["reply_to_message_id"] == 43
+    assert calls[1]["allow_sending_without_reply"] is True
+
+    assert "reply_parameters" not in calls[2]
+    assert "reply_to_message_id" not in calls[2]
+
+
+def test_quoted_bubble_falls_back_to_plain_reply_when_quote_rejected():
+    runtime = _runtime()
+    runtime.context.bot.send_message.side_effect = [
+        BadRequest("Bad Request: quote not found"),
+        SimpleNamespace(message_id=801),
+        SimpleNamespace(message_id=802),
+    ]
+    messages = [
+        OutgoingMessage("**Alice**", 42, 2, quote="устарело", quote_position=0),
+        OutgoingMessage("Bob", 43, 3),
+    ]
+
+    receipts = asyncio.run(deliver_addressed(messages, None, runtime))
+
+    assert receipts == [
+        DeliveredMessage("**Alice**", 801, 42, 2),
+        DeliveredMessage("Bob", 802, 43, 3),
+    ]
+    first, fallback, second = [
+        call.kwargs for call in runtime.context.bot.send_message.call_args_list
+    ]
+    assert "reply_parameters" in first
+    assert "reply_parameters" not in fallback
+    assert fallback["parse_mode"] == "HTML"
+    assert fallback["reply_to_message_id"] == 42
+    assert fallback["allow_sending_without_reply"] is True
+    assert second["reply_to_message_id"] == 43
+
+
+def test_quoted_bubble_html_parse_error_preserves_quote_then_falls_back_if_rejected():
+    runtime = _runtime(thread_id=55)
+    runtime.context.bot.send_message.side_effect = [
+        BadRequest("Can't parse entities"),
+        BadRequest("Bad Request: reply quote is invalid"),
+        SimpleNamespace(message_id=901),
+    ]
+    messages = [OutgoingMessage("**Hello**", 42, 2, quote="фрагмент", quote_position=1)]
+
+    receipts = asyncio.run(deliver_addressed(messages, None, runtime))
+
+    assert receipts == [DeliveredMessage("**Hello**", 901, 42, 2)]
+    calls = [call.kwargs for call in runtime.context.bot.send_message.call_args_list]
+    assert calls[0]["parse_mode"] == "HTML"
+    assert calls[0]["reply_parameters"].quote == "фрагмент"
+    assert "parse_mode" not in calls[1]
+    assert calls[1]["text"] == "Hello"
+    assert calls[1]["reply_parameters"].quote == "фрагмент"
+    assert "parse_mode" not in calls[2]
+    assert "reply_parameters" not in calls[2]
+    assert calls[2]["reply_to_message_id"] == 42
+    assert calls[2]["message_thread_id"] == 55

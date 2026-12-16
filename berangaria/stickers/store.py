@@ -16,8 +16,10 @@ outputDimensionality и taskType. Индекс и запрос идут в ОД�
 import logging
 import math
 import os
+import random
 import time
 import uuid
+from collections.abc import Sequence
 
 import httpx
 
@@ -32,6 +34,7 @@ from berangaria.config import (
     STICKER_MIN_SCORE,
     STICKER_TOP_K,
 )
+from berangaria.core.http_pool import get_sync_client, is_sync_client_patched
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +80,12 @@ def _post_embed(url, headers, body, timeout=60.0, max_retries=8):
     delay = 10.0
     last = None
     for attempt in range(max_retries):
-        with httpx.Client(timeout=timeout) as client:
-            r = client.post(url, headers=headers, json=body)
+        if is_sync_client_patched(httpx):
+            with httpx.Client(timeout=timeout) as client:
+                r = client.post(url, headers=headers, json=body)
+        else:
+            client = get_sync_client("gemini_embed")
+            r = client.post(url, headers=headers, json=body, timeout=timeout)
         if r.status_code == 200:
             return r.json()
         last = r
@@ -224,16 +231,136 @@ _NOISE_FRANCHISE = {None, "", "meme", "other", "unknown"}
 
 def _join_list(value) -> str | None:
     """Normalize a list/str field into a comma-separated non-empty string."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, str):
         text = value.strip()
         return text or None
     if isinstance(value, (list, tuple)):
-        parts = [str(item).strip() for item in value if str(item).strip()]
+        parts = [
+            str(item).strip()
+            for item in value
+            if item is not None and not isinstance(item, bool) and str(item).strip()
+        ]
         return ", ".join(parts) if parts else None
     text = str(value).strip()
     return text or None
+
+
+def _norm_text_field(value) -> str:
+    """Normalize an optional text field into a stripped string (never 'False'/'None')."""
+    return _join_list(value) or ""
+
+
+def _norm_str_list(value) -> list[str]:
+    """Normalize a list or comma-separated string into deduplicated non-empty strings."""
+    if value is None or isinstance(value, bool):
+        return []
+    if isinstance(value, str):
+        raw_items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_items = value
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None or isinstance(item, bool):
+            continue
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _record_point_key(rec: dict) -> str:
+    """Stable unique key for Qdrant point_id (``filename``, falling back to ``file_id``)."""
+    raw = rec.get("filename") or rec.get("file_id")
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
+def _record_file_id(rec: dict) -> str:
+    """Sendable Telegram ``file_id`` (explicit ``file_id``, else legacy ``filename``)."""
+    raw = rec.get("file_id") or rec.get("filename")
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip()
+
+
+def build_learned_sticker_record(
+    *,
+    file_id: str,
+    file_unique_id: str,
+    set_name: str = "",
+    emoji: str = "",
+    caption_data: dict | None = None,
+) -> dict:
+    """Construct a v3-compatible sticker record for SQLite ``learned_stickers`` and Qdrant.
+
+    Uses a stable ``filename`` derived from ``file_unique_id`` (``tg_<unique>.webp``)
+    so Qdrant point IDs stay stable if Telegram rotates ``file_id``, while keeping
+    the sendable Telegram ``file_id`` in ``file_id``.
+    """
+    clean_file_id = str(file_id or "").strip() if not isinstance(file_id, bool) else ""
+    clean_unique_id = (
+        str(file_unique_id or "").strip() if not isinstance(file_unique_id, bool) else ""
+    )
+    if not clean_file_id:
+        raise ValueError("file_id must be a non-empty string")
+    if not clean_unique_id:
+        raise ValueError("file_unique_id must be a non-empty string")
+
+    clean_set_name = str(set_name or "").strip() if not isinstance(set_name, bool) else ""
+    clean_emoji = str(emoji or "").strip() if not isinstance(emoji, bool) else ""
+    data = caption_data if isinstance(caption_data, dict) else {}
+
+    return {
+        "filename": f"tg_{clean_unique_id}.webp",
+        "file_id": clean_file_id,
+        "file_unique_id": clean_unique_id,
+        "set_name": clean_set_name,
+        "emoji": clean_emoji,
+        "description": _norm_text_field(data.get("description")),
+        "emotion": _norm_text_field(data.get("emotion")),
+        "secondary_emotions": _norm_str_list(data.get("secondary_emotions")),
+        "action": _norm_text_field(data.get("action")),
+        "use_cases": _norm_str_list(data.get("use_cases")),
+        "situation": _norm_text_field(data.get("situation")),
+        "keywords": _norm_str_list(data.get("keywords")),
+        "character": _norm_text_field(data.get("character")),
+        "franchise": _norm_text_field(data.get("franchise")),
+        "text_on_sticker": _norm_text_field(data.get("text_on_sticker")),
+    }
+
+
+def _merge_sticker_records(
+    base_records: Sequence[dict],
+    extra_records: Sequence[dict] | None = None,
+) -> list[dict]:
+    """Merge catalogue and learned sticker records, deduplicating by ``filename`` and ``file_unique_id``."""
+    merged: list[dict] = []
+    seen_filenames: set[str] = set()
+    seen_unique_ids: set[str] = set()
+
+    for source in (base_records or (), extra_records or ()):
+        for rec in source:
+            if not isinstance(rec, dict):
+                continue
+            key = _record_point_key(rec)
+            unique_id = _norm_text_field(rec.get("file_unique_id"))
+            if key and key in seen_filenames:
+                continue
+            if unique_id and unique_id in seen_unique_ids:
+                continue
+            if key:
+                seen_filenames.add(key)
+            if unique_id:
+                seen_unique_ids.add(unique_id)
+            merged.append(rec)
+    return merged
 
 
 def sticker_text(rec: dict) -> str:
@@ -296,24 +423,36 @@ def _build_sticker_points(records, vecs):
         )
     points = []
     for r, v in zip(records, vecs, strict=True):
-        fid = r.get("filename")
-        if not fid:
+        point_key = _record_point_key(r)
+        if not point_key:
             continue
+        sendable_fid = _record_file_id(r)
+        payload = {
+            "file_id": sendable_fid,
+            "description": r.get("description"),
+            "keywords": r.get("keywords") or [],
+            "emotion": r.get("emotion"),
+            "secondary_emotions": r.get("secondary_emotions") or [],
+            "use_cases": r.get("use_cases") or [],
+            "situation": r.get("situation"),
+            "action": r.get("action"),
+            "character": r.get("character"),
+            "franchise": r.get("franchise"),
+            "text_on_sticker": _norm_text_field(r.get("text_on_sticker")),
+        }
+        unique_id = _norm_text_field(r.get("file_unique_id"))
+        if unique_id:
+            payload["file_unique_id"] = unique_id
+        set_name = _norm_text_field(r.get("set_name"))
+        if set_name:
+            payload["set_name"] = set_name
+        emoji = _norm_text_field(r.get("emoji"))
+        if emoji:
+            payload["emoji"] = emoji
         points.append(PointStruct(
-            id=point_id(fid),
+            id=point_id(point_key),
             vector=v,
-            payload={
-                "file_id": fid,
-                "description": r.get("description"),
-                "keywords": r.get("keywords") or [],
-                "emotion": r.get("emotion"),
-                "secondary_emotions": r.get("secondary_emotions") or [],
-                "use_cases": r.get("use_cases") or [],
-                "situation": r.get("situation"),
-                "action": r.get("action"),
-                "character": r.get("character"),
-                "franchise": r.get("franchise"),
-            },
+            payload=payload,
         ))
     return points
 
@@ -371,14 +510,14 @@ def existing_ids(ids, client=None, batch=256) -> set:
 
 def missing_records(records, client=None):
     """Из списка записей стикеров оставляет только те, которых ещё нет в коллекции
-    (сравнение по детерминированному point_id из file_id). Записи без file_id отбрасываются."""
+    (сравнение по детерминированному point_id из filename/file_id). Записи без ключа отбрасываются."""
     client = client or get_client()
-    ids = [point_id(r["filename"]) for r in records if r.get("filename")]
+    ids = [point_id(key) for r in records if (key := _record_point_key(r))]
     have = existing_ids(ids, client)
     out = []
     for r in records:
-        fid = r.get("filename")
-        if fid and point_id(fid) not in have:
+        key = _record_point_key(r)
+        if key and point_id(key) not in have:
             out.append(r)
     return out
 
@@ -446,25 +585,36 @@ def set_applied_version(v: int) -> None:
         logger.warning(f"⚠️ Не удалось записать маркер версии индекса стикеров: {e}")
 
 
-def sync_from_file(path, limit=None, batch_size=50, sleep_between=1.5,
-                   recreate=False, force_all=False, on_progress=None):
+def sync_from_file(
+    path,
+    limit=None,
+    batch_size=50,
+    sleep_between=1.5,
+    recreate=False,
+    force_all=False,
+    on_progress=None,
+    extra_records: Sequence[dict] | None = None,
+):
     """
-    Sync Qdrant stickers collection from a catalogue file (.json or .jsonl).
-      - default: upsert only missing file_ids;
-      - force_all=True: re-embed every catalogue row and upsert (same point ids);
-      - recreate=True: verify GEMINI_API_KEY and embed all catalogue rows first,
+    Sync Qdrant stickers collection from a catalogue file (.json or .jsonl),
+    optionally merging ``extra_records`` (e.g. learned Telegram stickers from SQLite).
+      - default: upsert only missing point keys;
+      - force_all=True: re-embed every merged row and upsert (same point ids);
+      - recreate=True: verify GEMINI_API_KEY and embed all merged rows first,
         then drop and recreate the collection and upsert the precomputed vectors
-        (so missing keys or Gemini failures/rate limits never wipe the live index).
+        (so missing keys or Gemini failures/rate limits never wipe the live index,
+        and learned stickers survive index-version rebuilds).
     Blocking (embed + Qdrant) — call from a worker thread.
     """
-    records = load_sticker_records(path)
+    file_records = load_sticker_records(path) if path is not None else []
+    records = _merge_sticker_records(file_records, extra_records)
     client = get_client()
     if recreate:
         if not (GEMINI_API_KEY or "").strip():
             raise RuntimeError(
                 "GEMINI_API_KEY не задан — пересоздание индекса стикеров отменено"
             )
-        new = [r for r in records if r.get("filename")]
+        new = [r for r in records if _record_point_key(r)]
         if limit:
             new = new[:limit]
         if not new:
@@ -501,7 +651,7 @@ def sync_from_file(path, limit=None, batch_size=50, sleep_between=1.5,
     already = collection_count(client)
     if force_all:
         ensure_collection(client)  # создать, если нет; существующие точки перезапишем upsert'ом
-        new = [r for r in records if r.get("filename")]
+        new = [r for r in records if _record_point_key(r)]
     else:
         new = missing_records(records, client)
     if limit:
@@ -521,8 +671,8 @@ def sync_from_file(path, limit=None, batch_size=50, sleep_between=1.5,
 def search_stickers(query: str, top_k: int | None = None, min_score: float | None = None):
     """
     Ищет подходящие стикеры по текстовому описанию.
-    Возвращает list[dict]: {file_id, description, emotion, score}, отсортированный
-    по убыванию score, только выше порога min_score. Пустой список — ничего не найдено
+    Возвращает list[dict]: {file_id, description, emotion, keywords, franchise, text_on_sticker, score},
+    отсортированный по убыванию score, только выше порога min_score. Пустой список — ничего не найдено
     или коллекция недоступна (вызывающий код тогда просто не шлёт стикер).
     """
     top_k = top_k or STICKER_TOP_K
@@ -554,9 +704,87 @@ def search_stickers(query: str, top_k: int | None = None, min_score: float | Non
                 "emotion": pl.get("emotion"),
                 "keywords": pl.get("keywords") or [],
                 "franchise": pl.get("franchise"),
+                "text_on_sticker": _norm_text_field(pl.get("text_on_sticker")),
                 "score": p.score,
             })
         return out
     except Exception as e:
         logger.error(f"❌ Ошибка поиска стикера: {e}")
         return []
+
+
+def select_sticker_candidate(
+    candidates: Sequence[dict],
+    *,
+    recent_file_ids: Sequence[str] = (),
+    temperature: float = 0.08,
+    rng=None,
+    min_score: float | None = None,
+) -> dict | None:
+    """Pick a sticker candidate via score-weighted softmax with per-chat anti-repeat cooldown.
+
+    - Filters candidates below ``min_score`` (defaults to ``STICKER_MIN_SCORE``).
+    - Prefers candidates whose ``file_id`` is not in ``recent_file_ids``, falling
+      back to all eligible candidates only when every eligible candidate was used recently.
+    - Samples proportionally to ``exp((score - max_score) / temperature)`` so top matches
+      win far more often than marginal hits while keeping natural variety.
+    """
+    if not candidates:
+        return None
+    threshold = STICKER_MIN_SCORE if min_score is None else float(min_score)
+
+    eligible: list[tuple[dict, float]] = []
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        raw_score = cand.get("score")
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            continue
+        score = float(raw_score)
+        if not math.isfinite(score) or score < threshold:
+            continue
+        eligible.append((cand, score))
+
+    if not eligible:
+        return None
+
+    recent_set = {str(fid) for fid in (recent_file_ids or ()) if fid}
+    if recent_set:
+        fresh = [
+            item
+            for item in eligible
+            if str(item[0].get("file_id") or "") not in recent_set
+        ]
+        pool = fresh if fresh else eligible
+    else:
+        pool = eligible
+
+    if len(pool) == 1:
+        return pool[0][0]
+
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(float(temperature))
+        or float(temperature) <= 0.0
+    ):
+        return max(pool, key=lambda item: item[1])[0]
+
+    temp = float(temperature)
+    max_score = max(score for _, score in pool)
+    weights = [
+        math.exp(max((score - max_score) / temp, -700.0))
+        for _, score in pool
+    ]
+    items = [cand for cand, _ in pool]
+    chooser = rng if rng is not None else random
+    if hasattr(chooser, "choices"):
+        return chooser.choices(items, weights=weights, k=1)[0]
+    total = sum(weights)
+    target = chooser.random() * total
+    cumulative = 0.0
+    for cand, weight in zip(items, weights, strict=True):
+        cumulative += weight
+        if target <= cumulative:
+            return cand
+    return items[-1]

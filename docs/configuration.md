@@ -74,7 +74,7 @@ audio_max_duration_sec: 300
 - `image_vision_provider` (`BOT_IMAGE_VISION_PROVIDER` env override):
   - `"chat"` (default): photos, `media_group_id` albums, and static WebP stickers are cached in bounded memory (`media_image_cache`) and attached directly to the chat model as OpenAI `image_url` (`data:image/...;base64,...`) blocks. Cached images remain attached in the active history window until scheduled summarization compresses older turns, preserving KV-cache prefixes.
   - `"gemini"`: describes photos/albums/stickers in Russian via `gemini_model` and injects `[Image description: ...]`. Use this when switching `model` to a text-only LLM.
-- **Videos, circles, video stickers, and voice/audio**: Analyzed/transcribed via Gemini (`gemini_model`). Media downloads use the cloud Bot API `getFile` path (up to 20 MiB; configurable down via `BOT_VIDEO_MAX_FILE_SIZE_BYTES` and timeout via `TELEGRAM_MEDIA_TIMEOUT_SECONDS`).
+- **Videos, circles, video stickers, voice/audio, documents & polls**: Analyzed/transcribed via Gemini (`gemini_model`). Media downloads use the cloud Bot API `getFile` path (up to 20 MiB; configurable down via `BOT_VIDEO_MAX_FILE_SIZE_BYTES` and timeout via `TELEGRAM_MEDIA_TIMEOUT_SECONDS`). Allowlisted UTF-8 text/code/config/log documents (`<= 1 MiB`) are read directly (`[Document: ...]`), PDFs are parsed via Gemini, and Telegram polls are recorded passively (`[Poll: ...]`) without entering `memory_sources`.
 
 ### Seeing Other Bots in Groups (Native Bot API)
 
@@ -95,7 +95,7 @@ web_tool_max_per_turn: 6
 - `search_provider` (`BOT_SEARCH_PROVIDER` env override):
   - `"deepseek"` (default): uses DeepSeek's Search (`POST /v1/tools/search`) and Fetch (`POST /v1/tools/fetch`) endpoints with `DEEPSEEK_API_KEY`, falling back to `ddgs` / direct SSRF-pinned HTTP HTML extraction on transient errors.
   - `"ddgs"`: uses DuckDuckGo (`ddgs`) and the direct SSRF-pinned HTTP reader.
-- `read_url` always validates `http`/`https` scheme, rejects URL credentials, and rejects private/loopback/link-local IPs before any request.
+- `read_url` always validates `http`/`https` scheme, rejects URL credentials, and rejects private/loopback/link-local IPs before any request. YouTube links (`youtube.com`, `youtu.be`) also support metadata/transcript extraction.
 
 ### Memory (`Mem0` + `Qdrant` + `SQLite`)
 
@@ -163,7 +163,7 @@ multi_message_max_chars: 280
 multi_message_max_total_chars: 900
 ```
 
-- `send_sticker(query)` performs a single-step vector search in Qdrant and posts a random match among the top hits above `sticker_min_score`.
+- `send_sticker(query)` performs a single-step vector search in Qdrant and picks a match via score-weighted softmax with per-chat anti-repeat cooldown. Owner commands `/steal` (reply to a sticker) and `/addpack <pack|url>` learn additional stickers into SQLite (`learned_stickers`) and Qdrant, and startup sync merges them into both incremental syncs and index-version rebuilds.
 - `send_messages` sends 1–5 short bubbles, each with an optional `reply_to` (`[#N]` handle from current chat history).
 
 ### Access Control, Alerts & Cost Tracking
@@ -180,6 +180,8 @@ price_completion: 0.60
 ```
 
 - The first ID in `allowed_users` is the authenticated owner (`OWNER_USER_ID`), represented by server-generated `[Owner: Name]` metadata.
+- Dynamic allowlist overlays are persisted in SQLite (`runtime_settings`) via owner DM commands `/access`, `/allow [user|group] <id>` (or reply to a forwarded message), `/deny [user|group] <id>`, and throttled owner DM "knock" notifications with inline Allow/Ignore buttons when an unauthorized human DMs the bot or mentions it in an unknown group (stranger bots are always ignored silently, and `OWNER_USER_ID` cannot be revoked).
+- Owner DM diagnostics: `/health` and the `/dashboard` `Чаты` (per-chat cost breakdown, including summarization) and `Система` (live polling/Qdrant/Mem0/queue/cache/disk health) tabs. Scoped `/` command menus are registered best-effort via `set_my_commands` at startup.
 - `admin_alert_chat_id`: `null` sends throttled critical alerts to `OWNER_USER_ID`; set a single integer chat ID to override.
 - `price_*` (USD per 1M tokens) are required on startup. Provider-reported `usage.cost` takes precedence when present.
 

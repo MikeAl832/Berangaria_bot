@@ -693,7 +693,358 @@ def test_is_uncacheable_media_description_and_no_unused_audio_constant():
     assert vision.is_uncacheable_media_description("")
     assert vision.is_uncacheable_media_description(vision.VISION_FAILED_IMAGE)
     assert vision.is_uncacheable_media_description(vision.VISION_FAILED_VIDEO)
+    assert vision.is_uncacheable_media_description(vision.VISION_FAILED_DOCUMENT)
     assert vision.is_uncacheable_media_description(vision.VISION_FAILED_DOWNLOAD_VIDEO)
     assert vision.is_uncacheable_media_description(vision.VISION_FAILED_DOWNLOAD_STICKER)
+    assert vision.is_uncacheable_media_description(vision.VISION_FAILED_DOWNLOAD_DOCUMENT)
     assert vision.is_uncacheable_media_description("(не удалось загрузить)")
     assert not vision.is_uncacheable_media_description("Кот сидит на окне")
+    assert not vision.is_uncacheable_media_description(vision.POLICY_BLOCKED_DOCUMENT)
+
+
+def test_video_prompt_variants_for_video_note_and_animation(monkeypatch):
+    monkeypatch.setattr(vision, "BOT_NAMES", ["Бер", "Берангария"])
+
+    default_prompt = vision._video_prompt(12.0)
+    note_prompt = vision._video_prompt(8.0, media_kind="video_note")
+    anim_prompt = vision._video_prompt(3.0, media_kind="animation")
+
+    assert "Это видео длиной 12 секунд" in default_prompt
+    assert "речь/звуки/музыку" in default_prompt
+
+    assert "кружочек" in note_prompt.lower()
+    assert "дословно транскрибируй" in note_prompt.lower()
+    assert "«Бер»" in note_prompt
+    assert "«Берангария»" in note_prompt
+    assert "1 короткое предложение" in note_prompt
+
+    assert "gif" in anim_prompt.lower()
+    assert "речь" not in anim_prompt.lower()
+    assert "музык" not in anim_prompt.lower()
+
+
+def test_describe_video_forwards_media_kind_and_removes_temp_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-test")
+    monkeypatch.setattr(vision, "BOT_NAMES", ["Бер"])
+
+    video_path = tmp_path / "circle.mp4"
+    video_path.write_bytes(b"fake-circle-bytes")
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "Бер, привет! (парень идёт по улице)"}]},
+                }],
+            }
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["prompt"] = json["contents"][0]["parts"][0]["text"]
+            return _Resp()
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    result = asyncio.run(
+        vision.describe_video(
+            video_path=str(video_path),
+            mime="video/mp4",
+            duration=7.0,
+            media_kind="video_note",
+        )
+    )
+
+    assert result == "Бер, привет! (парень идёт по улице)"
+    assert "кружочек" in captured["prompt"].lower()
+    assert "«Бер»" in captured["prompt"]
+    assert not video_path.exists()
+
+
+def test_vision_uses_shared_http_pool_when_httpx_not_patched(monkeypatch):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-test")
+
+    pool_calls = []
+    post_calls = []
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "пул сработал"}]},
+                }],
+            }
+
+    class _PooledClient:
+        async def post(self, url, json=None, headers=None, timeout=None):
+            post_calls.append({"url": url, "timeout": timeout})
+            return _Resp()
+
+    pooled = _PooledClient()
+
+    def _fake_get_async_client(name="default", **kwargs):
+        pool_calls.append(name)
+        return pooled
+
+    monkeypatch.setattr(vision.http_pool, "is_async_client_patched", lambda _m=None: False)
+    monkeypatch.setattr(vision.http_pool, "get_async_client", _fake_get_async_client)
+
+    result = asyncio.run(vision.describe_image_bytes(b"img", "image/jpeg"))
+
+    assert result == "пул сработал"
+    assert pool_calls == ["gemini"]
+    assert len(post_calls) == 1
+    assert post_calls[0]["timeout"] == 180.0
+
+
+def test_describe_document_inline_and_preserves_local_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-test")
+
+    pdf_path = tmp_path / "contract.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nfake-pdf-body")
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "Договор аренды на 12 месяцев."}]},
+                }],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 12},
+            }
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            return _Resp()
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    result = asyncio.run(
+        vision.describe_document(str(pdf_path), mime_type="application/pdf", filename="contract.pdf")
+    )
+
+    assert result == "Договор аренды на 12 месяцев."
+    parts = captured["json"]["contents"][0]["parts"]
+    assert "contract.pdf" in parts[0]["text"]
+    assert parts[1]["inline_data"]["mime_type"] == "application/pdf"
+    # Caller retains ownership of local file.
+    assert pdf_path.exists()
+
+
+def test_describe_document_large_uploads_and_schedules_remote_delete(monkeypatch, tmp_path):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-test")
+    monkeypatch.setattr(vision, "GEMINI_INLINE_MAX_BYTES", 4)
+
+    pdf_path = tmp_path / "large.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4-large-payload")
+    deleted_urls = []
+    captured_parts = []
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured_parts.append(json["contents"][0]["parts"])
+            return _FakeUploadResponse(
+                payload={
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "Большой отчёт Q4."}]},
+                    }],
+                }
+            )
+
+        async def delete(self, url, headers=None):
+            deleted_urls.append(url)
+            return _FakeUploadResponse()
+
+    async def _fake_upload(file_path, mime):
+        assert mime == "application/pdf"
+        return "https://generativelanguage.googleapis.com/v1beta/files/pdf99"
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _Client())
+    monkeypatch.setattr(vision, "_gemini_upload_file", _fake_upload)
+
+    async def _run():
+        res = await vision.describe_document(str(pdf_path), filename="large.pdf")
+        pending = list(vision._BACKGROUND_TASKS)
+        if pending:
+            await asyncio.gather(*pending)
+            await asyncio.sleep(0)
+        return res
+
+    result = asyncio.run(_run())
+
+    assert result == "Большой отчёт Q4."
+    assert captured_parts[0][1] == {
+        "file_data": {
+            "mime_type": "application/pdf",
+            "file_uri": "https://generativelanguage.googleapis.com/v1beta/files/pdf99",
+        }
+    }
+    assert deleted_urls == ["https://generativelanguage.googleapis.com/v1beta/files/pdf99"]
+
+
+def test_describe_document_policy_block_and_failure_cases(monkeypatch, tmp_path):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-test")
+
+    pdf_path = tmp_path / "blocked.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4-data")
+
+    class _BlockedClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            return _FakeUploadResponse(
+                payload={"promptFeedback": {"blockReason": "SAFETY"}, "candidates": []}
+            )
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _BlockedClient())
+    assert asyncio.run(vision.describe_document(str(pdf_path))) == vision.POLICY_BLOCKED_DOCUMENT
+
+    # Missing file and oversized file return "".
+    assert asyncio.run(vision.describe_document(str(tmp_path / "missing.pdf"))) == ""
+    monkeypatch.setattr(vision, "GEMINI_DOCUMENT_MAX_BYTES", 4)
+    assert asyncio.run(vision.describe_document(str(pdf_path))) == ""
+
+
+def test_caption_sticker_for_index_parses_v3_json_and_fenced_output(monkeypatch):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    captured = {}
+    fenced_payload = (
+        "```json\n"
+        '{"emotion": "ирония", "secondary_emotions": ["скепсис", "ухмылка", "скепсис"], '
+        '"action": "прищурился и улыбается", '
+        '"use_cases": ["ну да конечно", "сарказм"], '
+        '"situation": "Когда собеседник несёт сомнительный тейк.", '
+        '"keywords": "кот, ухмылка, сарказм", '
+        '"character": "null", "franchise": "meme", '
+        '"text_on_sticker": "да ладно", '
+        '"description": "Рыжий кот скептически прищурился с подписью."}\n'
+        "```"
+    )
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["url"] = url
+            captured["json"] = json
+            return _FakeUploadResponse(
+                payload={
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": fenced_payload}]},
+                    }],
+                }
+            )
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _Client())
+
+    record = asyncio.run(
+        vision.caption_sticker_for_index(
+            b"webp-bytes",
+            mime_type="image/webp",
+            emoji="😏",
+            set_name="funny_cats",
+        )
+    )
+
+    assert "gemini-3.5-flash-lite:generateContent" in captured["url"]
+    assert captured["json"]["generationConfig"]["responseMimeType"] == "application/json"
+    assert "temperature" not in captured["json"]["generationConfig"]
+    assert record == {
+        "emotion": "ирония",
+        "secondary_emotions": ["скепсис", "ухмылка"],
+        "action": "прищурился и улыбается",
+        "use_cases": ["ну да конечно", "сарказм"],
+        "situation": "Когда собеседник несёт сомнительный тейк.",
+        "keywords": ["кот", "ухмылка", "сарказм"],
+        "character": "",
+        "franchise": "meme",
+        "text_on_sticker": "да ладно",
+        "description": "Рыжий кот скептически прищурился с подписью.",
+    }
+
+
+def test_caption_sticker_for_index_handles_invalid_json_block_and_errors(monkeypatch):
+    monkeypatch.setattr(vision, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(vision, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    responses = iter([
+        _FakeUploadResponse(
+            payload={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "not json"}]}}]}
+        ),
+        _FakeUploadResponse(
+            payload={"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}]}
+        ),
+        _FakeUploadResponse(
+            payload={"promptFeedback": {"blockReason": "SAFETY"}, "candidates": []}
+        ),
+        _FakeUploadResponse(status_code=500, text="server error"),
+    ])
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            return next(responses)
+
+    async def _no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(vision.httpx, "AsyncClient", lambda **kwargs: _Client())
+    monkeypatch.setattr(vision.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(vision, "GEMINI_GENERATE_MAX_ATTEMPTS", 1)
+
+    assert asyncio.run(vision.caption_sticker_for_index(b"x")) is None
+    assert asyncio.run(vision.caption_sticker_for_index(b"x")) is None
+    assert asyncio.run(vision.caption_sticker_for_index(b"x")) is None
+    assert asyncio.run(vision.caption_sticker_for_index(b"x")) is None
+    assert asyncio.run(vision.caption_sticker_for_index(b"")) is None

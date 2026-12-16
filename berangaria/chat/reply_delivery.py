@@ -59,6 +59,15 @@ async def delete_turn_status(turn: Any) -> None:
         turn.status_text = None
 
 
+def _is_quote_rejected_error(error: BaseException) -> bool:
+    """True when Telegram rejects an exact reply quote."""
+    error_text = str(error).lower()
+    return any(
+        marker in error_text
+        for marker in ("quote not found", "reply quote", "quoted part")
+    )
+
+
 async def deliver(
     text: str,
     target_mid: int | None,
@@ -139,12 +148,7 @@ async def deliver(
         try:
             return await send_raw(body, html, reply_mid, with_quote=True)
         except BadRequest as error:
-            error_text = str(error).lower()
-            quote_rejected = any(
-                marker in error_text
-                for marker in ("quote not found", "reply quote", "quoted part")
-            )
-            if not quote or not quote_rejected:
+            if not quote or not _is_quote_rejected_error(error):
                 raise
             logger.warning(
                 "⚠️ [yellow]Telegram отклонил точную цитату; "
@@ -234,28 +238,59 @@ async def deliver_addressed(
                     slept_total += delay
 
             use_html = len(reply_html) <= 4096
-            kwargs = {
-                "chat_id": chat_id,
-                "text": reply_html if use_html else reply_plain,
-            }
-            if thread_id is not None:
-                kwargs["message_thread_id"] = thread_id
-            if message.reply_mid is not None:
-                kwargs["reply_to_message_id"] = message.reply_mid
-                # Telegram drops the link instead of failing if the target is
-                # gone: a deleted message must not cost the whole reply.
-                kwargs["allow_sending_without_reply"] = True
-            if use_html:
-                kwargs["parse_mode"] = "HTML"
+            use_quote = bool(message.reply_mid is not None and message.quote)
+
+            async def send_bubble(
+                body: str,
+                html: bool,
+                *,
+                with_quote: bool,
+                msg: OutgoingMessage = message,
+            ):
+                kwargs: dict[str, Any] = {"chat_id": chat_id, "text": body}
+                if thread_id is not None:
+                    kwargs["message_thread_id"] = thread_id
+                if msg.reply_mid is not None:
+                    if with_quote and msg.quote:
+                        kwargs["reply_parameters"] = ReplyParameters(
+                            message_id=msg.reply_mid,
+                            allow_sending_without_reply=True,
+                            quote=msg.quote,
+                            quote_position=msg.quote_position,
+                        )
+                    else:
+                        kwargs["reply_to_message_id"] = msg.reply_mid
+                        # Telegram drops the link instead of failing if the target is
+                        # gone: a deleted message must not cost the whole reply.
+                        kwargs["allow_sending_without_reply"] = True
+                if html:
+                    kwargs["parse_mode"] = "HTML"
+                return await runtime.context.bot.send_message(**kwargs)
+
+            async def send_bubble_with_quote_fallback(body: str, html: bool):
+                nonlocal use_quote
+                try:
+                    return await send_bubble(body, html, with_quote=use_quote)
+                except BadRequest as error:
+                    if not use_quote or not _is_quote_rejected_error(error):
+                        raise
+                    logger.warning(
+                        "Addressed reply quote rejected; retrying plain reply: %s",
+                        error,
+                    )
+                    use_quote = False
+                    return await send_bubble(body, html, with_quote=False)
+
             try:
-                sent = await runtime.context.bot.send_message(**kwargs)
+                sent = await send_bubble_with_quote_fallback(
+                    reply_html if use_html else reply_plain,
+                    use_html,
+                )
             except BadRequest as error:
                 if not use_html or not runtime.is_parse_error(error):
                     raise
                 logger.warning("Addressed HTML rejected; sending plain text: %s", error)
-                kwargs["text"] = reply_plain
-                kwargs.pop("parse_mode")
-                sent = await runtime.context.bot.send_message(**kwargs)
+                sent = await send_bubble_with_quote_fallback(reply_plain, False)
             delivered.append(
                 DeliveredMessage(
                     text=message.text,

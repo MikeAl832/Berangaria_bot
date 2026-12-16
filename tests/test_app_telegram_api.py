@@ -41,8 +41,15 @@ def test_message_intake_stays_serialized(monkeypatch):
     app = main.build_telegram_application()
     main.register_handlers(app)
 
-    intake = {main.handle_message, main.handle_media, main.handle_video,
-              main.handle_sticker, main.handle_voice}
+    intake = {
+        main.handle_message,
+        main.handle_media,
+        main.handle_video,
+        main.handle_sticker,
+        main.handle_voice,
+        main.handle_document,
+        main.handle_poll,
+    }
     seen = set()
     for handler in _handlers(app):
         callback = getattr(handler, "callback", None)
@@ -56,7 +63,22 @@ def test_message_intake_stays_serialized(monkeypatch):
 
 @pytest.mark.parametrize(
     "command",
-    ["start", "clear", "stats", "ping", "top", "dashboard", "random", "summarize"],
+    [
+        "start",
+        "clear",
+        "stats",
+        "ping",
+        "top",
+        "dashboard",
+        "health",
+        "access",
+        "allow",
+        "deny",
+        "steal",
+        "addpack",
+        "random",
+        "summarize",
+    ],
 )
 def test_documented_commands_are_registered(command, monkeypatch):
     app = main.build_telegram_application()
@@ -82,6 +104,17 @@ def test_dashboard_callback_handler_is_registered(monkeypatch):
     assert any(
         isinstance(handler, CallbackQueryHandler)
         and handler.callback is main.dashboard_callback
+        for handler in _handlers(app)
+    )
+
+
+def test_access_callback_handler_is_registered(monkeypatch):
+    app = main.build_telegram_application()
+    main.register_handlers(app)
+
+    assert any(
+        isinstance(handler, CallbackQueryHandler)
+        and handler.callback is main.access_callback
         for handler in _handlers(app)
     )
 
@@ -143,6 +176,130 @@ def test_post_init_installs_get_updates_probe():
     assert getattr(app.bot.get_updates, "_berangaria_poll_probe", False) is True
 
 
+def test_post_init_registers_scoped_bot_commands_and_survives_scope_failure(
+    monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from telegram import (
+        BotCommandScopeAllGroupChats,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeChat,
+    )
+
+    monkeypatch.setattr(main, "OWNER_USER_ID", 12345)
+    calls = []
+
+    async def fake_set_my_commands(commands, scope=None):
+        calls.append(([c.command for c in commands], scope))
+        if isinstance(scope, BotCommandScopeChat):
+            raise RuntimeError("chat not initiated")
+
+    fake_bot = SimpleNamespace(
+        _bot_user=SimpleNamespace(id=999),
+        get_updates=None,
+        set_my_commands=fake_set_my_commands,
+    )
+    fake_app = SimpleNamespace(bot=fake_bot)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(main._telegram_post_init(fake_app))
+
+    assert len(calls) == 3
+    priv_cmds, priv_scope = calls[0]
+    grp_cmds, grp_scope = calls[1]
+    owner_cmds, owner_scope = calls[2]
+
+    assert isinstance(priv_scope, BotCommandScopeAllPrivateChats)
+    assert priv_cmds == ["start", "clear", "stats", "summarize", "ping"]
+    assert isinstance(grp_scope, BotCommandScopeAllGroupChats)
+    assert grp_cmds == ["start", "clear", "stats", "random", "summarize", "top", "ping"]
+    assert isinstance(owner_scope, BotCommandScopeChat)
+    assert owner_scope.chat_id == 12345
+    assert owner_cmds == [
+        "start",
+        "clear",
+        "stats",
+        "summarize",
+        "ping",
+        "dashboard",
+        "health",
+        "access",
+        "allow",
+        "deny",
+        "steal",
+        "addpack",
+    ]
+    assert "Не удалось зарегистрировать меню команд (owner)" in caplog.text
+
+
+def test_sync_stickers_on_start_passes_learned_stickers_in_incremental_and_migration(
+    monkeypatch, tmp_path
+):
+    from berangaria import config as app_config
+    from berangaria.stickers import store as stickers_store
+
+    sync_file = tmp_path / "stickers.json"
+    sync_file.write_text("[]", encoding="utf-8")
+    learned = [{"file_unique_id": "u1", "file_id": "f1", "filename": "tg_u1.webp"}]
+
+    monkeypatch.setattr(app_config, "STICKER_ENABLED", True)
+    monkeypatch.setattr(app_config, "STICKER_AUTO_SYNC", True)
+    monkeypatch.setattr(app_config, "STICKER_SYNC_FILE", str(sync_file))
+    monkeypatch.setattr(app_config, "STICKER_SYNC_MAX_PER_START", 0)
+    monkeypatch.setattr(app_config, "STICKER_INDEX_VERSION", 3)
+    monkeypatch.setattr(main.state, "list_learned_stickers", lambda: learned)
+
+    recorded_calls = []
+
+    def fake_sync(path, **kwargs):
+        recorded_calls.append((path, kwargs))
+        return {"added": 1, "already": 0, "total": 1}
+
+    monkeypatch.setattr(stickers_store, "sync_from_file", fake_sync)
+
+    # 1. Migration branch (applied < STICKER_INDEX_VERSION).
+    set_versions = []
+    monkeypatch.setattr(stickers_store, "get_applied_version", lambda: 2)
+    monkeypatch.setattr(
+        stickers_store, "set_applied_version", lambda v: set_versions.append(v)
+    )
+    asyncio.run(main.sync_stickers_on_start())
+    assert recorded_calls[-1][1]["recreate"] is True
+    assert recorded_calls[-1][1]["extra_records"] == learned
+    assert set_versions == [3]
+
+    # 2. Incremental branch (applied >= STICKER_INDEX_VERSION).
+    monkeypatch.setattr(stickers_store, "get_applied_version", lambda: 3)
+    asyncio.run(main.sync_stickers_on_start())
+    assert "recreate" not in recorded_calls[-1][1]
+    assert recorded_calls[-1][1]["extra_records"] == learned
+
+
+def test_summarize_scheduled_keys_passes_key_to_summarize_history(monkeypatch):
+    from berangaria.chat import llm_client
+
+    seen_keys = []
+
+    async def fake_summarize(history, *, key=None, session_id=None):
+        seen_keys.append(key)
+        return [{"role": "user", "content": "[Previous conversation summary: ok]", "is_summary": True}]
+
+    monkeypatch.setattr(llm_client, "summarize_history", fake_summarize)
+    monkeypatch.setattr(main, "SUMMARY_INTERVAL", 2)
+    monkeypatch.setattr(main, "SUMMARY_MIN_EXTRA", 2)
+    monkeypatch.setattr(main, "SUMMARY_QUIET_SECONDS", 0.0)
+    monkeypatch.setattr(main.state, "save_history", lambda key: True)
+    main.state.histories["group_-555"] = [
+        {"role": "user", "content": f"m{i}"} for i in range(6)
+    ]
+
+    done, postponed = asyncio.run(main._summarize_scheduled_keys(["group_-555"]))
+    assert done == 1
+    assert postponed == []
+    assert seen_keys == ["group_-555"]
+
+
 def test_periodic_summarization_awaits_async_cleanup_old_chats(monkeypatch):
     """H13: periodic_summarization must await async state.cleanup_old_chats."""
     sleep_calls = 0
@@ -171,12 +328,21 @@ def test_periodic_summarization_awaits_async_cleanup_old_chats(monkeypatch):
     assert cleanup_awaited == [72]
 
 
-def test_post_stop_hook_is_registered_and_cancels_tasks_before_bot_shutdown():
-    """M28: PTB post_stop cancels background tasks before Application.shutdown closes bot."""
+def test_post_stop_hook_is_registered_and_cancels_tasks_before_bot_shutdown(monkeypatch):
+    """M28 + 9a: PTB post_stop cancels background tasks and closes HTTP pools before shutdown."""
     app = main.build_telegram_application()
     assert app.post_stop is main._telegram_post_stop
 
     events: list[str] = []
+
+    async def fake_close_async():
+        events.append("http_async_closed")
+
+    def fake_close_sync():
+        events.append("http_sync_closed")
+
+    monkeypatch.setattr(main.http_pool, "close_all_async_clients", fake_close_async)
+    monkeypatch.setattr(main.http_pool, "close_all_sync_clients", fake_close_sync)
 
     async def _run():
         started = asyncio.Event()
@@ -199,7 +365,12 @@ def test_post_stop_hook_is_registered_and_cancels_tasks_before_bot_shutdown():
         events.append("bot_shutdown")
 
     asyncio.run(_run())
-    assert events == ["bg_cancelled", "bot_shutdown"]
+    assert events == [
+        "bg_cancelled",
+        "http_async_closed",
+        "http_sync_closed",
+        "bot_shutdown",
+    ]
     assert main._BACKGROUND_TASKS_KEY not in app.bot_data
 
 
@@ -235,13 +406,24 @@ def test_main_cancels_background_tasks_in_post_stop_and_fallback_on_early_error(
         )
         monkeypatch.setattr(main.state, "load_all_histories", lambda: 0)
         monkeypatch.setattr(main.state, "histories", {})
+        heartbeat_bots = []
+        pool_closes = []
+
+        async def _fake_close_async():
+            pool_closes.append("async")
+
+        def _fake_close_sync():
+            pool_closes.append("sync")
+
+        monkeypatch.setattr(main.http_pool, "close_all_async_clients", _fake_close_async)
+        monkeypatch.setattr(main.http_pool, "close_all_sync_clients", _fake_close_sync)
         monkeypatch.setattr(main, "periodic_summarization", lambda bot: _make_job("summary"))
         monkeypatch.setattr(main, "sync_stickers_on_start", lambda: _make_job("stickers"))
         monkeypatch.setattr(main, "periodic_memory_flush", lambda bot: _make_job("memory"))
         monkeypatch.setattr(
             main.polling_diagnostics,
             "polling_heartbeat_loop",
-            lambda: _make_job("heartbeat"),
+            lambda bot=None: heartbeat_bots.append(bot) or _make_job("heartbeat"),
         )
 
         async def _noop_wait():
@@ -261,6 +443,9 @@ def test_main_cancels_background_tasks_in_post_stop_and_fallback_on_early_error(
         finally:
             asyncio.set_event_loop(None)
             loop.close()
+        assert heartbeat_bots == [app.bot]
+        assert "async" in pool_closes
+        assert "sync" in pool_closes
         return events, created_tasks
 
     # 1. Normal stop path: PTB invokes post_stop before closing bot HTTP client.

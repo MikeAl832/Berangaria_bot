@@ -3,8 +3,13 @@ from types import SimpleNamespace
 
 from telegram.error import BadRequest
 
-from berangaria.chat.outgoing_message import DeliveredMessage
-from berangaria.chat.reply_delivery import DeliveryRuntime, deliver, deliver_multi
+from berangaria.chat.outgoing_message import DeliveredMessage, OutgoingMessage
+from berangaria.chat.reply_delivery import (
+    DeliveryRuntime,
+    deliver,
+    deliver_addressed,
+    deliver_multi,
+)
 
 
 class _Bot:
@@ -144,3 +149,22 @@ def test_deliver_multi_partial_failure_returns_confirmed_delivered_messages():
 
     assert receipts == [DeliveredMessage("Один", 801, reply_mid=9, reply_sid=1)]
     assert len(bot.calls) == 2
+
+
+def test_deliver_addressed_matches_deliver_quote_rejection_fallback():
+    bot = _Bot(reject_quote=True)
+
+    receipts = asyncio.run(
+        deliver_addressed(
+            [OutgoingMessage("Ответ", 42, 2, quote="устаревшая цитата", quote_position=0)],
+            None,
+            _runtime(bot),
+        )
+    )
+
+    assert receipts == [DeliveredMessage("Ответ", 702, reply_mid=42, reply_sid=2)]
+    assert bot.calls[0]["reply_parameters"].message_id == 42
+    assert bot.calls[0]["reply_parameters"].quote == "устаревшая цитата"
+    assert "reply_parameters" not in bot.calls[1]
+    assert bot.calls[1]["reply_to_message_id"] == 42
+    assert bot.calls[1]["allow_sending_without_reply"] is True

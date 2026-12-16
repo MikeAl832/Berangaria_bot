@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, TypeAlias
@@ -50,11 +50,19 @@ def is_valid_memory_scope(scope: str) -> bool:
 
 class RuntimeSettingKey(str, Enum):
     RANDOM_REPLY_CHANCE = "random_reply_chance"
+    ALLOWED_USERS_EXTRA = "allowed_users_extra"
+    ALLOWED_USERS_REVOKED = "allowed_users_revoked"
+    ALLOWED_GROUPS_EXTRA = "allowed_groups_extra"
+    ALLOWED_GROUPS_REVOKED = "allowed_groups_revoked"
 
 
 @dataclass(frozen=True)
 class RuntimeSettings:
     random_reply_chance: int
+    allowed_users_extra: frozenset[int] = frozenset()
+    allowed_users_revoked: frozenset[int] = frozenset()
+    allowed_groups_extra: frozenset[int] = frozenset()
+    allowed_groups_revoked: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,12 @@ class MemoryFactWrite:
 
 # Изменяемый шанс случайного ответа (для команды /random)
 random_reply_chance: int = DEFAULT_RANDOM_REPLY_CHANCE  # загружается из config/БД при старте
+
+# Динамические наложения списков доступа поверх config.yaml (хранятся в runtime_settings).
+allowed_users_extra: set[int] = set()
+allowed_users_revoked: set[int] = set()
+allowed_groups_extra: set[int] = set()
+allowed_groups_revoked: set[int] = set()
 
 
 def record_group_activity(chat_id: int) -> int:
@@ -484,6 +498,17 @@ def init_db() -> None:
             "description TEXT NOT NULL, "
             "created_at REAL NOT NULL, "
             "updated_at REAL NOT NULL)"
+        )
+        _db_execute(
+            "CREATE TABLE IF NOT EXISTS learned_stickers ("
+            "file_unique_id TEXT PRIMARY KEY, "
+            "filename TEXT NOT NULL UNIQUE, "
+            "file_id TEXT NOT NULL, "
+            "set_name TEXT NOT NULL DEFAULT '', "
+            "emoji TEXT NOT NULL DEFAULT '', "
+            "record_json TEXT NOT NULL, "
+            "added_by INTEGER, "
+            "created_at REAL NOT NULL)"
         )
         _db_execute(
             "UPDATE memory_sources SET status='pending', needs_reconcile=1, "
@@ -1044,6 +1069,207 @@ def list_memory_facts(scope: str | None = None) -> list[MemoryFactRecord]:
     return [_memory_fact_from_row(row) for row in rows]
 
 
+def get_memory_queue_summary() -> dict[str, int]:
+    """Return memory queue status counts and total approved facts in one query."""
+    empty = {
+        "waiting": 0,
+        "pending": 0,
+        "processing": 0,
+        "dead": 0,
+        "needs_reconcile": 0,
+        "total_facts": 0,
+    }
+    try:
+        rows = _db_execute(
+            "SELECT "
+            "  COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0), "
+            "  COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0), "
+            "  COALESCE(SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END), 0), "
+            "  COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0), "
+            "  COALESCE(SUM(CASE WHEN needs_reconcile != 0 "
+            "    AND status IN ('waiting', 'pending', 'processing') THEN 1 ELSE 0 END), 0), "
+            "  (SELECT COUNT(*) FROM memory_facts) "
+            "FROM memory_sources",
+            fetch=True,
+        )
+    except sqlite3.Error as exc:
+        logger.warning("⚠️ Не удалось получить сводку очереди памяти: %s", exc)
+        return empty
+    if not rows:
+        return empty
+    waiting, pending, processing, dead, needs_reconcile, total_facts = rows[0]
+    return {
+        "waiting": int(waiting or 0),
+        "pending": int(pending or 0),
+        "processing": int(processing or 0),
+        "dead": int(dead or 0),
+        "needs_reconcile": int(needs_reconcile or 0),
+        "total_facts": int(total_facts or 0),
+    }
+
+
+def _validate_telegram_id(value: Any, name: str) -> int:
+    """Validate a Telegram user or chat ID (strict int, rejecting bool)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} должен быть целым числом")
+    return value
+
+
+def upsert_learned_sticker(
+    record: dict[str, Any],
+    *,
+    added_by: int | None = None,
+) -> bool:
+    """Insert or update a learned Telegram sticker record in SQLite.
+
+    Returns ``True`` when the write commits durably and ``False`` on invalid
+    input or SQLite error (e.g. a ``filename`` conflict across distinct
+    ``file_unique_id`` values).
+    """
+    if not isinstance(record, dict):
+        return False
+    file_unique_id = str(record.get("file_unique_id") or "").strip()
+    file_id = str(record.get("file_id") or "").strip()
+    filename = str(record.get("filename") or "").strip()
+    if not file_unique_id or not file_id:
+        return False
+    if not filename:
+        filename = f"tg_{file_unique_id}.webp"
+
+    set_name = str(record.get("set_name") or "").strip()
+    emoji = str(record.get("emoji") or "").strip()
+    added_by_id = (
+        _validate_telegram_id(added_by, "added_by")
+        if added_by is not None
+        else None
+    )
+
+    normalized = dict(record)
+    normalized["file_unique_id"] = file_unique_id
+    normalized["filename"] = filename
+    normalized["file_id"] = file_id
+    normalized["set_name"] = set_name
+    normalized["emoji"] = emoji
+
+    try:
+        record_json = json.dumps(normalized, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "⚠️ Не удалось сериализовать learned_sticker '%s': %s",
+            file_unique_id,
+            exc,
+        )
+        return False
+
+    now = time.time()
+    try:
+        _db_execute(
+            "INSERT INTO learned_stickers "
+            "(file_unique_id, filename, file_id, set_name, emoji, "
+            "record_json, added_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(file_unique_id) DO UPDATE SET "
+            "filename = excluded.filename, "
+            "file_id = excluded.file_id, "
+            "set_name = excluded.set_name, "
+            "emoji = excluded.emoji, "
+            "record_json = excluded.record_json, "
+            "added_by = COALESCE(excluded.added_by, learned_stickers.added_by)",
+            (
+                file_unique_id,
+                filename,
+                file_id,
+                set_name,
+                emoji,
+                record_json,
+                added_by_id,
+                now,
+            ),
+        )
+        return True
+    except sqlite3.Error as exc:
+        logger.warning(
+            "⚠️ Не удалось сохранить learned_sticker '%s': %s",
+            file_unique_id,
+            exc,
+        )
+        return False
+
+
+def list_learned_stickers() -> list[dict[str, Any]]:
+    """Return learned sticker records from SQLite, safely skipping corrupt JSON.
+
+    Always preserves the latest ``file_id`` and metadata columns from the row.
+    """
+    try:
+        rows = _db_execute(
+            "SELECT file_unique_id, filename, file_id, set_name, emoji, record_json "
+            "FROM learned_stickers ORDER BY created_at ASC, file_unique_id ASC",
+            fetch=True,
+        ) or []
+    except sqlite3.Error as exc:
+        logger.warning("⚠️ Не удалось прочитать learned_stickers: %s", exc)
+        return []
+
+    records: list[dict[str, Any]] = []
+    for file_unique_id, filename, file_id, set_name, emoji, record_json in rows:
+        try:
+            parsed = json.loads(record_json)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "⚠️ Пропущена битая запись learned_stickers '%s': %s",
+                file_unique_id,
+                exc,
+            )
+            continue
+        if not isinstance(parsed, dict):
+            logger.warning(
+                "⚠️ Пропущена не-объектная запись learned_stickers '%s'",
+                file_unique_id,
+            )
+            continue
+        item = dict(parsed)
+        item["file_unique_id"] = str(file_unique_id)
+        item["filename"] = str(filename)
+        item["file_id"] = str(file_id)
+        item["set_name"] = str(set_name or "")
+        item["emoji"] = str(emoji or "")
+        records.append(item)
+    return records
+
+
+def count_learned_stickers() -> int:
+    """Return the count of learned stickers persisted in SQLite."""
+    try:
+        rows = _db_execute("SELECT COUNT(*) FROM learned_stickers", fetch=True)
+    except sqlite3.Error as exc:
+        logger.warning("⚠️ Не удалось посчитать learned_stickers: %s", exc)
+        return 0
+    if not rows or rows[0][0] is None:
+        return 0
+    return int(rows[0][0])
+
+
+def delete_learned_sticker(file_unique_id: str) -> bool:
+    """Delete a learned sticker by ``file_unique_id``. Returns True if a row was deleted."""
+    uid = str(file_unique_id or "").strip()
+    if not uid:
+        return False
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM learned_stickers WHERE file_unique_id = ?",
+            (uid,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except sqlite3.Error as exc:
+        logger.warning("⚠️ Не удалось удалить learned_sticker '%s': %s", uid, exc)
+        return False
+    finally:
+        conn.close()
+
+
 def validate_random_reply_chance(value: Any) -> int:
     """Возвращает валидный шанс случайного ответа или бросает ValueError."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1071,6 +1297,65 @@ def _save_runtime_setting(key: RuntimeSettingKey, value: Any) -> None:
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
         (key.value, data, time.time()),
     )
+
+
+def _save_runtime_settings(items: Mapping[RuntimeSettingKey, Any]) -> None:
+    """Persist multiple runtime_settings keys atomically in one SQLite transaction."""
+    if not items:
+        return
+    now = time.time()
+    rows = [
+        (key.value, json.dumps(value, ensure_ascii=False), now)
+        for key, value in items.items()
+    ]
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "INSERT INTO runtime_settings(key, value, updated_at) VALUES(?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            rows,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _parse_stored_id_set(raw: Any, key: RuntimeSettingKey) -> set[int]:
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        raise ValueError(f"{key.value} должен быть списком целых чисел")
+    parsed: set[int] = set()
+    for item in raw:
+        parsed.add(_validate_telegram_id(item, key.value))
+    return parsed
+
+
+def _load_allowlist_set(key: RuntimeSettingKey) -> set[int]:
+    try:
+        stored = _load_runtime_setting(key)
+        return _parse_stored_id_set(stored, key)
+    except Exception as exc:
+        logger.warning(
+            "⚠️ Не удалось загрузить runtime-настройку %s: %s; использую пустой список",
+            key.value,
+            exc,
+        )
+        return set()
+
+
+def reset_runtime_settings() -> None:
+    """Reset in-memory runtime settings and allowlist overlays to clean defaults."""
+    global random_reply_chance
+    random_reply_chance = DEFAULT_RANDOM_REPLY_CHANCE
+    allowed_users_extra.clear()
+    allowed_users_revoked.clear()
+    allowed_groups_extra.clear()
+    allowed_groups_revoked.clear()
 
 
 def load_runtime_settings(default_random_reply_chance: int) -> RuntimeSettings:
@@ -1101,8 +1386,28 @@ def load_runtime_settings(default_random_reply_chance: int) -> RuntimeSettings:
             "использую config.yaml"
         )
 
+    users_extra = _load_allowlist_set(RuntimeSettingKey.ALLOWED_USERS_EXTRA)
+    users_revoked = _load_allowlist_set(RuntimeSettingKey.ALLOWED_USERS_REVOKED)
+    groups_extra = _load_allowlist_set(RuntimeSettingKey.ALLOWED_GROUPS_EXTRA)
+    groups_revoked = _load_allowlist_set(RuntimeSettingKey.ALLOWED_GROUPS_REVOKED)
+
     random_reply_chance = chance
-    return RuntimeSettings(random_reply_chance=chance)
+    allowed_users_extra.clear()
+    allowed_users_extra.update(users_extra)
+    allowed_users_revoked.clear()
+    allowed_users_revoked.update(users_revoked)
+    allowed_groups_extra.clear()
+    allowed_groups_extra.update(groups_extra)
+    allowed_groups_revoked.clear()
+    allowed_groups_revoked.update(groups_revoked)
+
+    return RuntimeSettings(
+        random_reply_chance=chance,
+        allowed_users_extra=frozenset(allowed_users_extra),
+        allowed_users_revoked=frozenset(allowed_users_revoked),
+        allowed_groups_extra=frozenset(allowed_groups_extra),
+        allowed_groups_revoked=frozenset(allowed_groups_revoked),
+    )
 
 
 def set_random_reply_chance(value: int) -> int:
@@ -1113,6 +1418,151 @@ def set_random_reply_chance(value: int) -> int:
     _save_runtime_setting(RuntimeSettingKey.RANDOM_REPLY_CHANCE, chance)
     random_reply_chance = chance
     return chance
+
+
+def get_effective_allowed_users(
+    base_users: Iterable[int],
+    owner_id: int | None = None,
+) -> set[int]:
+    """Return effective allowed users: (base | extra) - revoked, always including owner_id."""
+    effective = {
+        int(uid)
+        for uid in base_users
+        if isinstance(uid, int) and not isinstance(uid, bool)
+    }
+    effective |= allowed_users_extra
+    effective -= allowed_users_revoked
+    if owner_id is not None:
+        effective.add(_validate_telegram_id(owner_id, "owner_id"))
+    return effective
+
+
+def get_effective_allowed_groups(base_groups: Iterable[int]) -> set[int]:
+    """Return effective allowed group chat IDs: (base | extra) - revoked."""
+    effective = {
+        int(cid)
+        for cid in base_groups
+        if isinstance(cid, int) and not isinstance(cid, bool)
+    }
+    effective |= allowed_groups_extra
+    effective -= allowed_groups_revoked
+    return effective
+
+
+def _persist_allowlist_pair(
+    *,
+    extra_key: RuntimeSettingKey,
+    revoked_key: RuntimeSettingKey,
+    extra_target: set[int],
+    revoked_target: set[int],
+    new_extra: set[int],
+    new_revoked: set[int],
+) -> bool:
+    """Persist an allowlist extra/revoked pair atomically before mutating RAM."""
+    try:
+        _save_runtime_settings(
+            {
+                extra_key: sorted(new_extra),
+                revoked_key: sorted(new_revoked),
+            }
+        )
+    except Exception as exc:
+        logger.warning(
+            "⚠️ Не удалось сохранить runtime-список доступа (%s/%s): %s",
+            extra_key.value,
+            revoked_key.value,
+            exc,
+        )
+        return False
+    extra_target.clear()
+    extra_target.update(new_extra)
+    revoked_target.clear()
+    revoked_target.update(new_revoked)
+    return True
+
+
+def allow_user(user_id: int) -> bool:
+    """Persistently grant user access (adds to extra, removes from revoked).
+
+    Write-through to SQLite ``runtime_settings`` before mutating RAM. Returns
+    ``True`` once persisted, or ``False`` if the SQLite write fails.
+    """
+    uid = _validate_telegram_id(user_id, "user_id")
+    return _persist_allowlist_pair(
+        extra_key=RuntimeSettingKey.ALLOWED_USERS_EXTRA,
+        revoked_key=RuntimeSettingKey.ALLOWED_USERS_REVOKED,
+        extra_target=allowed_users_extra,
+        revoked_target=allowed_users_revoked,
+        new_extra=allowed_users_extra | {uid},
+        new_revoked=allowed_users_revoked - {uid},
+    )
+
+
+def deny_user(user_id: int, *, owner_id: int | None = None) -> bool:
+    """Persistently revoke user access (adds to revoked, removes from extra).
+
+    Refuses to revoke ``owner_id`` (returning ``False`` without touching SQLite
+    or RAM). Write-through to SQLite ``runtime_settings`` before mutating RAM;
+    returns ``True`` once persisted, or ``False`` on refusal or SQLite error.
+    """
+    uid = _validate_telegram_id(user_id, "user_id")
+    if owner_id is not None:
+        oid = _validate_telegram_id(owner_id, "owner_id")
+        if uid == oid:
+            logger.warning("⚠️ Попытка отозвать доступ владельца (user_id=%s) отклонена", uid)
+            return False
+    return _persist_allowlist_pair(
+        extra_key=RuntimeSettingKey.ALLOWED_USERS_EXTRA,
+        revoked_key=RuntimeSettingKey.ALLOWED_USERS_REVOKED,
+        extra_target=allowed_users_extra,
+        revoked_target=allowed_users_revoked,
+        new_extra=allowed_users_extra - {uid},
+        new_revoked=allowed_users_revoked | {uid},
+    )
+
+
+def allow_group(chat_id: int) -> bool:
+    """Persistently grant group chat access (adds to extra, removes from revoked).
+
+    Write-through to SQLite ``runtime_settings`` before mutating RAM. Returns
+    ``True`` once persisted, or ``False`` if the SQLite write fails.
+    """
+    cid = _validate_telegram_id(chat_id, "chat_id")
+    return _persist_allowlist_pair(
+        extra_key=RuntimeSettingKey.ALLOWED_GROUPS_EXTRA,
+        revoked_key=RuntimeSettingKey.ALLOWED_GROUPS_REVOKED,
+        extra_target=allowed_groups_extra,
+        revoked_target=allowed_groups_revoked,
+        new_extra=allowed_groups_extra | {cid},
+        new_revoked=allowed_groups_revoked - {cid},
+    )
+
+
+def deny_group(chat_id: int) -> bool:
+    """Persistently revoke group chat access (adds to revoked, removes from extra).
+
+    Write-through to SQLite ``runtime_settings`` before mutating RAM. Returns
+    ``True`` once persisted, or ``False`` if the SQLite write fails.
+    """
+    cid = _validate_telegram_id(chat_id, "chat_id")
+    return _persist_allowlist_pair(
+        extra_key=RuntimeSettingKey.ALLOWED_GROUPS_EXTRA,
+        revoked_key=RuntimeSettingKey.ALLOWED_GROUPS_REVOKED,
+        extra_target=allowed_groups_extra,
+        revoked_target=allowed_groups_revoked,
+        new_extra=allowed_groups_extra - {cid},
+        new_revoked=allowed_groups_revoked | {cid},
+    )
+
+
+def get_allowlist_overrides() -> dict[str, list[int]]:
+    """Return sorted copies of the 4 dynamic allowlist overlay sets."""
+    return {
+        "allowed_users_extra": sorted(allowed_users_extra),
+        "allowed_users_revoked": sorted(allowed_users_revoked),
+        "allowed_groups_extra": sorted(allowed_groups_extra),
+        "allowed_groups_revoked": sorted(allowed_groups_revoked),
+    }
 
 
 def load_all_histories() -> int:

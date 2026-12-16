@@ -130,6 +130,7 @@ TOOLS = [
                 "Prefer over a badge reaction when replying in the thread; use reaction-only when adding nothing at all. "
                 "Stickers are indexed in Russian by emotion, action, occasion, keywords, character, and visual description; "
                 "query with short emotion/occasion tags rather than retelling the chat. "
+                "Optionally pass [#N] as 'id' to reply to a specific message with the sticker. "
                 "Success ends the turn and discards accompanying plain text. "
                 "Not for direct questions, help requests, or after web_search. On a miss, try one tighter query or reply in words."
             ),
@@ -143,7 +144,11 @@ TOOLS = [
                             "Examples: 'отказ, не хочу', 'ирония, сарказм', 'отчаяние, паника', "
                             "'радость, ржу', 'усталость, всё', 'злость, бесит'."
                         ),
-                    }
+                    },
+                    "id": {
+                        "type": "integer",
+                        "description": "Optional [#N] message ID to reply to with the sticker.",
+                    },
                 },
                 "required": ["query"],
             },
@@ -182,7 +187,9 @@ TOOLS = [
                 "with a blank line inside one plain-text reply. Reserve plain text for a single compact thought "
                 "or long structured explanations (code blocks/lists). "
                 "Available after web_search/read_url (address the user who asked, not the tool output). "
-                "Omit reply_to for standalone bubbles. Success ends the turn and discards accompanying plain text; "
+                "Omit reply_to for standalone bubbles. To highlight specific words in a bubble's reply header, "
+                "optionally pass 'quote' alongside 'reply_to' copied EXACTLY from that target's [Message: ...] text. "
+                "Success ends the turn and discards accompanying plain text; "
                 "do not combine with reply_to_message or send_sticker."
             ),
             "parameters": {
@@ -198,11 +205,15 @@ TOOLS = [
                                     "type": "integer",
                                     "description": "Optional existing [#N] handle to reply to in this chat.",
                                 },
+                                "quote": {
+                                    "type": "string",
+                                    "description": "Optional exact substring of the reply_to target message to highlight in Telegram's reply header.",
+                                },
                             },
                             "required": ["text"],
                             "additionalProperties": False,
                         },
-                        "description": "Messages in delivery order, each with an optional reply_to.",
+                        "description": "Messages in delivery order, each with optional reply_to and quote.",
                         "minItems": 1,
                         "maxItems": 5,
                     }
