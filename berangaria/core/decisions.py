@@ -67,14 +67,26 @@ class DecisionResponse:
     usage: DecisionUsage
 
 
-def _clamp01(value: object, *, default: float = 0.0) -> float:
+def _parse_finite_float(value: object, *, field: str, q_key: str) -> float:
+    if isinstance(value, bool):
+        raise DecisionTransientError(
+            f"в ответе Decisions API для {q_key!r} поле {field} имеет тип bool"
+        )
     try:
         number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
-    if math.isnan(number):
-        return default
-    return max(0.0, min(1.0, number))
+    except (TypeError, ValueError) as exc:
+        raise DecisionTransientError(
+            f"в ответе Decisions API для {q_key!r} некорректное поле {field}: {value!r}"
+        ) from exc
+    if not math.isfinite(number):
+        raise DecisionTransientError(
+            f"в ответе Decisions API для {q_key!r} нефинитное поле {field}: {value!r}"
+        )
+    return number
+
+
+def _parse_probability(value: object, *, field: str, q_key: str) -> float:
+    return max(0.0, min(1.0, _parse_finite_float(value, field=field, q_key=q_key)))
 
 
 def _normalize_model_name(model: str | None) -> str:
@@ -130,10 +142,10 @@ def _parse_answer(q_key: str, raw: object) -> DecisionAnswer:
         raw_prob = raw.get("noul") if "noul" in raw else raw.get("probability")
         if raw_prob is None:
             raise DecisionTransientError(f"в NoulAnswer {q_key!r} нет вероятности")
-        prob = _clamp01(raw_prob)
+        prob = _parse_probability(raw_prob, field="noul", q_key=q_key)
         conf_raw = raw.get("confidence")
         conf = (
-            _clamp01(conf_raw)
+            _parse_probability(conf_raw, field="confidence", q_key=q_key)
             if conf_raw is not None
             else max(prob, 1.0 - prob)
         )
@@ -145,11 +157,20 @@ def _parse_answer(q_key: str, raw: object) -> DecisionAnswer:
             raise DecisionTransientError(f"в ChoiceAnswer {q_key!r} нет choice")
         probs_raw = raw.get("probabilities")
         probs: dict[str, float] = {}
-        if isinstance(probs_raw, dict):
-            probs = {str(k): _clamp01(v) for k, v in probs_raw.items()}
+        if probs_raw is not None:
+            if not isinstance(probs_raw, dict):
+                raise DecisionTransientError(
+                    f"в ChoiceAnswer {q_key!r} поле probabilities не является объектом"
+                )
+            probs = {
+                str(k): _parse_probability(
+                    v, field=f"probabilities[{k!r}]", q_key=q_key
+                )
+                for k, v in probs_raw.items()
+            }
         conf_raw = raw.get("confidence")
         conf = (
-            _clamp01(conf_raw)
+            _parse_probability(conf_raw, field="confidence", q_key=q_key)
             if conf_raw is not None
             else probs.get(selected, 0.0)
         )
@@ -157,19 +178,23 @@ def _parse_answer(q_key: str, raw: object) -> DecisionAnswer:
 
     if q_type == "score" or (not q_type and "score" in raw):
         raw_score = raw.get("score")
-        try:
-            score_val = float(raw_score)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise DecisionTransientError(
-                f"в ScoreAnswer {q_key!r} некорректный score"
-            ) from exc
+        score_val = _parse_finite_float(raw_score, field="score", q_key=q_key)
         probs_raw = raw.get("probabilities")
         probs = {}
-        if isinstance(probs_raw, dict):
-            probs = {str(k): _clamp01(v) for k, v in probs_raw.items()}
+        if probs_raw is not None:
+            if not isinstance(probs_raw, dict):
+                raise DecisionTransientError(
+                    f"в ScoreAnswer {q_key!r} поле probabilities не является объектом"
+                )
+            probs = {
+                str(k): _parse_probability(
+                    v, field=f"probabilities[{k!r}]", q_key=q_key
+                )
+                for k, v in probs_raw.items()
+            }
         conf_raw = raw.get("confidence")
         conf = (
-            _clamp01(conf_raw)
+            _parse_probability(conf_raw, field="confidence", q_key=q_key)
             if conf_raw is not None
             else max(probs.values(), default=0.0)
         )

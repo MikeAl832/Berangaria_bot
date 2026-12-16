@@ -3,6 +3,7 @@
 import asyncio
 
 from berangaria.chat import handlers
+from berangaria.chat.media_handlers import album_cache_key
 from berangaria.core import state
 from berangaria.media import vision
 
@@ -118,7 +119,7 @@ def test_album_photos_one_gemini_call(monkeypatch):
     assert queued[0]["message_id"] == 11
 
     # Cache key covers the whole album.
-    cache_key = handlers._album_cache_key(["u1", "u2", "u3"])
+    cache_key = album_cache_key(["u1", "u2", "u3"])
     assert state.get_cached_media_description(cache_key) == "общее описание альбома"
 
 
@@ -166,7 +167,7 @@ def test_album_cache_hit_skips_vision(monkeypatch):
     monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
     monkeypatch.setattr(handlers, "ALBUM_GATHER_SECONDS", 0.05)
 
-    cache_key = handlers._album_cache_key(["a", "b"])
+    cache_key = album_cache_key(["a", "b"])
     state.cache_media_description(cache_key, "из кэша")
 
     describe_calls = []
@@ -237,7 +238,7 @@ def test_album_policy_block_passed_to_queue(monkeypatch):
 
     assert queued == [vision.POLICY_BLOCKED_IMAGE]
     # Policy placeholder is cacheable so we do not re-hit Gemini for the same album.
-    assert state.get_cached_media_description(handlers._album_cache_key(["p1", "p2"]))
+    assert state.get_cached_media_description(album_cache_key(["p1", "p2"]))
 
 
 def test_native_chat_vision_skips_gemini_and_renders_image_urls(monkeypatch):

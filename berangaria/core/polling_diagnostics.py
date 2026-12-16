@@ -317,7 +317,6 @@ async def polling_heartbeat_loop(sleep=None, *, exit_fn=None) -> None:
     while True:
         await sleeper(HEARTBEAT_INTERVAL_SECONDS)
         try:
-            touch_loop_beat()
             ctx = format_context()
             logger.info("📡 Polling heartbeat: %s", ctx)
             if poll_stall_should_exit():
@@ -330,12 +329,18 @@ async def polling_heartbeat_loop(sleep=None, *, exit_fn=None) -> None:
                 flush_log_handlers()
                 killer(1)
                 return
-            since_poll = snapshot().seconds_since_poll
-            if since_poll is not None and since_poll >= STALE_POLL_SECONDS:
+            touch_loop_beat()
+            snap = snapshot()
+            stale_for = (
+                snap.seconds_since_poll
+                if snap.seconds_since_poll is not None
+                else snap.uptime_seconds
+            )
+            if stale_for is not None and stale_for >= STALE_POLL_SECONDS:
                 logger.warning(
                     "📡 Polling stalled: нет успешного getUpdates уже %.0fс "
                     "(порог %.0fс) | %s",
-                    since_poll,
+                    stale_for,
                     STALE_POLL_SECONDS,
                     ctx,
                 )

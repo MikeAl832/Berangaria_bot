@@ -119,3 +119,233 @@ def test_upsert_stickers_raises_on_embedding_count_mismatch(monkeypatch):
         sticker_store.upsert_stickers(records, client=_FakeClient(), batch_size=10)
 
     assert upserts == []
+
+
+def test_embed_texts_single_item_uses_embed_content_directly(monkeypatch):
+    """M25: single-text embed must hit :embedContent once, never :batchEmbedContents."""
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "test-key")
+    calls = []
+
+    def fake_post(url, headers, body, timeout=60.0, max_retries=8):
+        calls.append({"url": url, "timeout": timeout, "max_retries": max_retries})
+        return {"embedding": {"values": [3.0, 4.0]}}
+
+    monkeypatch.setattr(sticker_store, "_post_embed", fake_post)
+
+    vecs = sticker_store.embed_texts(
+        ["ирония, ухмылка"], task_type="RETRIEVAL_QUERY", timeout=10.0, max_retries=1
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["url"].endswith(":embedContent")
+    assert calls[0]["timeout"] == 10.0
+    assert calls[0]["max_retries"] == 1
+    assert vecs == [pytest.approx([0.6, 0.8])]
+
+
+def test_search_stickers_single_request_no_double_timeout_on_error(monkeypatch):
+    """M25: search_stickers failure must not trigger a second 10s fallback request."""
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "test-key")
+    urls = []
+
+    class _Point:
+        def __init__(self, score, payload):
+            self.score = score
+            self.payload = payload
+
+    class _QueryRes:
+        def __init__(self, points):
+            self.points = points
+
+    class _FakeClient:
+        def collection_exists(self, name):
+            return True
+
+        def query_points(self, **kwargs):
+            return _QueryRes([
+                _Point(0.9, {"file_id": "fid-1", "description": "ухмылка", "emotion": "ирония"})
+            ])
+
+    monkeypatch.setattr(sticker_store, "get_client", lambda: _FakeClient())
+
+    # 1) Success path uses :embedContent directly once.
+    def fake_post_ok(url, headers, body, timeout=60.0, max_retries=8):
+        urls.append((url, timeout, max_retries))
+        return {"embedding": {"values": [1.0, 0.0]}}
+
+    monkeypatch.setattr(sticker_store, "_post_embed", fake_post_ok)
+    hits = sticker_store.search_stickers("ирония", top_k=3, min_score=0.5)
+    assert len(hits) == 1
+    assert hits[0]["file_id"] == "fid-1"
+    assert len(urls) == 1
+    assert urls[0][0].endswith(":embedContent")
+    assert urls[0][1] == 10.0
+    assert urls[0][2] == 1
+
+    # 2) Timeout / 500 path makes only 1 HTTP call (<=10s), never falls back to a 2nd call.
+    urls.clear()
+
+    def fake_post_timeout(url, headers, body, timeout=60.0, max_retries=8):
+        urls.append((url, timeout, max_retries))
+        raise TimeoutError("10s timeout")
+
+    monkeypatch.setattr(sticker_store, "_post_embed", fake_post_timeout)
+    assert sticker_store.search_stickers("ирония", top_k=3, min_score=0.5) == []
+    assert len(urls) == 1
+    assert urls[0][0].endswith(":embedContent")
+
+
+def test_sync_from_file_recreate_missing_key_preserves_live_collection(
+    monkeypatch, tmp_path
+):
+    """M26: recreate=True must not wipe live collection when GEMINI_API_KEY is empty."""
+    path = tmp_path / "pack.json"
+    path.write_text(
+        json.dumps([{"filename": "f1", "emotion": "радость"}]),
+        encoding="utf-8",
+    )
+
+    events = []
+
+    class _FakeClient:
+        def collection_exists(self, name):
+            return True
+
+        def delete_collection(self, name):
+            events.append("delete")
+
+        def create_collection(self, **kwargs):
+            events.append("create")
+
+        def upsert(self, **kwargs):
+            events.append("upsert")
+
+    monkeypatch.setattr(sticker_store, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "")
+
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        sticker_store.sync_from_file(path, recreate=True, force_all=True)
+
+    assert events == []
+
+
+def test_sync_from_file_recreate_embed_failure_preserves_live_collection(
+    monkeypatch, tmp_path
+):
+    """M26: recreate=True must not wipe live collection if Gemini fails mid-embedding."""
+    path = tmp_path / "pack.json"
+    path.write_text(
+        json.dumps([
+            {"filename": "f1", "emotion": "радость"},
+            {"filename": "f2", "emotion": "грусть"},
+            {"filename": "f3", "emotion": "шок"},
+        ]),
+        encoding="utf-8",
+    )
+
+    events = []
+    embed_calls = 0
+
+    class _FakeClient:
+        def collection_exists(self, name):
+            return True
+
+        def delete_collection(self, name):
+            events.append("delete")
+
+        def create_collection(self, **kwargs):
+            events.append("create")
+
+        def upsert(self, **kwargs):
+            events.append("upsert")
+
+    def flaky_embed(texts, **kwargs):
+        nonlocal embed_calls
+        embed_calls += 1
+        if embed_calls == 2:
+            raise sticker_store._RateLimited("429 on second batch")
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(sticker_store, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(sticker_store, "embed_texts", flaky_embed)
+
+    with pytest.raises(sticker_store._RateLimited, match="429"):
+        sticker_store.sync_from_file(
+            path, batch_size=2, sleep_between=0.0, recreate=True, force_all=True
+        )
+
+    assert embed_calls == 2
+    assert events == []
+
+
+def test_sync_from_file_recreate_embeds_all_before_deleting_collection(
+    monkeypatch, tmp_path
+):
+    """M26: recreate=True embeds all batches first, then recreates and upserts."""
+    path = tmp_path / "pack.json"
+    path.write_text(
+        json.dumps([
+            {"filename": "f1", "emotion": "радость"},
+            {"filename": "f2", "emotion": "грусть"},
+            {"filename": "f3", "emotion": "шок"},
+        ]),
+        encoding="utf-8",
+    )
+
+    events = []
+    progress_calls = []
+
+    class _CountRes:
+        def __init__(self, count):
+            self.count = count
+
+    class _FakeClient:
+        def __init__(self):
+            self.stored = ["old-orphan"]
+
+        def collection_exists(self, name):
+            return True
+
+        def delete_collection(self, name):
+            events.append("delete")
+            self.stored.clear()
+
+        def create_collection(self, **kwargs):
+            events.append("create")
+
+        def upsert(self, collection_name, points):
+            events.append(("upsert", len(points)))
+            self.stored.extend(p.id for p in points)
+
+        def count(self, name, exact=True):
+            return _CountRes(len(self.stored))
+
+    def fake_embed(texts, **kwargs):
+        events.append(("embed", len(texts)))
+        return [[1.0, 0.0] for _ in texts]
+
+    client = _FakeClient()
+    monkeypatch.setattr(sticker_store, "get_client", lambda: client)
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(sticker_store, "embed_texts", fake_embed)
+
+    res = sticker_store.sync_from_file(
+        path,
+        batch_size=2,
+        sleep_between=0.0,
+        recreate=True,
+        force_all=True,
+        on_progress=lambda done, total: progress_calls.append((done, total)),
+    )
+
+    assert res == {"in_file": 3, "already": 0, "added": 3, "total": 3}
+    assert events == [
+        ("embed", 2),
+        ("embed", 1),
+        "delete",
+        "create",
+        ("upsert", 2),
+        ("upsert", 1),
+    ]
+    assert progress_calls == [(2, 3), (3, 3)]

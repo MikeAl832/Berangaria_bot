@@ -169,3 +169,127 @@ def test_periodic_summarization_awaits_async_cleanup_old_chats(monkeypatch):
         asyncio.run(main.periodic_summarization())
 
     assert cleanup_awaited == [72]
+
+
+def test_post_stop_hook_is_registered_and_cancels_tasks_before_bot_shutdown():
+    """M28: PTB post_stop cancels background tasks before Application.shutdown closes bot."""
+    app = main.build_telegram_application()
+    assert app.post_stop is main._telegram_post_stop
+
+    events: list[str] = []
+
+    async def _run():
+        started = asyncio.Event()
+
+        async def bg_job():
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                events.append("bg_cancelled")
+                raise
+
+        task = asyncio.create_task(bg_job())
+        await started.wait()
+        app.bot_data[main._BACKGROUND_TASKS_KEY] = [task]
+
+        # PTB's Application.__run invokes post_stop(self) immediately before shutdown().
+        await app.post_stop(app)
+        assert task.done()
+        events.append("bot_shutdown")
+
+    asyncio.run(_run())
+    assert events == ["bg_cancelled", "bot_shutdown"]
+    assert main._BACKGROUND_TASKS_KEY not in app.bot_data
+
+
+def test_main_cancels_background_tasks_in_post_stop_and_fallback_on_early_error(
+    monkeypatch,
+):
+    """M28: main() cancels tasks in post_stop before shutdown, and falls back in finally."""
+    from types import SimpleNamespace
+
+    from berangaria.memory import pipeline as memory_pipeline
+
+    def _run_main_with_polling(run_polling_impl):
+        events: list[str] = []
+        created_tasks: list[str] = []
+
+        async def _make_job(name):
+            created_tasks.append(name)
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                events.append(f"cancelled:{name}")
+                raise
+
+        app = main.build_telegram_application()
+        monkeypatch.setattr(main, "build_telegram_application", lambda: app)
+        monkeypatch.setattr(main, "register_handlers", lambda _app: None)
+        monkeypatch.setattr(main.state, "init_db", lambda: None)
+        monkeypatch.setattr(main.memory_store, "initialize_memory", lambda **kw: None)
+        monkeypatch.setattr(
+            main.state,
+            "load_runtime_settings",
+            lambda **kw: SimpleNamespace(random_reply_chance=10),
+        )
+        monkeypatch.setattr(main.state, "load_all_histories", lambda: 0)
+        monkeypatch.setattr(main.state, "histories", {})
+        monkeypatch.setattr(main, "periodic_summarization", lambda bot: _make_job("summary"))
+        monkeypatch.setattr(main, "sync_stickers_on_start", lambda: _make_job("stickers"))
+        monkeypatch.setattr(main, "periodic_memory_flush", lambda bot: _make_job("memory"))
+        monkeypatch.setattr(
+            main.polling_diagnostics,
+            "polling_heartbeat_loop",
+            lambda: _make_job("heartbeat"),
+        )
+
+        async def _noop_wait():
+            return None
+
+        async def _noop_process():
+            return SimpleNamespace(processed=0, approved=0)
+
+        monkeypatch.setattr(memory_pipeline, "wait_for_memory_worker", _noop_wait)
+        monkeypatch.setattr(memory_pipeline, "process_pending_memory", _noop_process)
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        monkeypatch.setattr(app, "run_polling", lambda **kw: run_polling_impl(app, loop, events))
+        try:
+            main.main()
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+        return events, created_tasks
+
+    # 1. Normal stop path: PTB invokes post_stop before closing bot HTTP client.
+    def _normal_run_polling(app, loop, events):
+        loop.run_until_complete(asyncio.sleep(0))
+        loop.run_until_complete(app.post_stop(app))
+        events.append("bot_shutdown")
+
+    events, created = _run_main_with_polling(_normal_run_polling)
+    assert set(created) == {"summary", "stickers", "memory", "heartbeat"}
+    shutdown_idx = events.index("bot_shutdown")
+    for name in ("summary", "stickers", "memory", "heartbeat"):
+        assert events.index(f"cancelled:{name}") < shutdown_idx
+
+    # 2. Early bootstrap failure before post_stop: finally fallback still cancels all tasks.
+    early_events: list[str] = []
+
+    def _early_fail_run_polling(app, loop, events):
+        nonlocal early_events
+        early_events = events
+        loop.run_until_complete(asyncio.sleep(0))
+        raise RuntimeError("bootstrap failed")
+
+    with pytest.raises(RuntimeError, match="bootstrap failed"):
+        _run_main_with_polling(_early_fail_run_polling)
+
+    assert set(early_events) == {
+        "cancelled:summary",
+        "cancelled:stickers",
+        "cancelled:memory",
+        "cancelled:heartbeat",
+    }

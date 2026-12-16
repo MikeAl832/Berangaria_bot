@@ -10,6 +10,11 @@ from berangaria.chat import handlers
 from berangaria.core import state
 
 
+@pytest.fixture(autouse=True)
+def _allow_test_group(monkeypatch):
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-100])
+
+
 def make_update(
     *,
     text: str | None = "новый текст",

@@ -5,7 +5,7 @@ everything else is set in config.yaml at the repository root.
 """
 import copy
 import os
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -121,13 +121,50 @@ if CHAT_PROVIDER not in {"deepseek", "openrouter"}:
         f"chat_provider должен быть 'deepseek' или 'openrouter' (получено {CHAT_PROVIDER!r})"
     )
 
+def _resolve_chat_api_url(
+    chat_provider: str,
+    *,
+    env: Mapping[str, str],
+    yaml_config: Mapping[str, object],
+) -> str:
+    """Resolve chat completions URL without leaking credentials across providers.
+
+    If ``BOT_CHAT_PROVIDER`` overrides ``config.yaml``'s ``chat_provider`` and
+    ``CHAT_API_URL`` is not explicitly set in the environment, ignore the stale
+    ``chat_api_url`` in ``config.yaml`` (which belongs to the other provider)
+    and fall back to the active provider's default endpoint.
+    """
+    default_url = (
+        OPENROUTER_API_URL if chat_provider == "openrouter" else DEEPSEEK_API_URL
+    )
+    env_url = env.get("CHAT_API_URL")
+    if isinstance(env_url, str) and env_url.strip():
+        return env_url.strip()
+    if env_url is not None:
+        return default_url
+
+    raw_yaml_provider = yaml_config.get("chat_provider")
+    yaml_provider = (
+        raw_yaml_provider.strip().lower()
+        if isinstance(raw_yaml_provider, str) and raw_yaml_provider.strip()
+        else "deepseek"
+    )
+    if chat_provider != yaml_provider:
+        return default_url
+
+    yaml_url = yaml_config.get("chat_api_url")
+    if isinstance(yaml_url, str) and yaml_url.strip():
+        return yaml_url.strip()
+    return default_url
+
+
 _default_chat_url = (
     OPENROUTER_API_URL if CHAT_PROVIDER == "openrouter" else DEEPSEEK_API_URL
 )
-CHAT_API_URL = _str_setting(
-    "CHAT_API_URL",
-    "chat_api_url",
-    _default_chat_url,
+CHAT_API_URL = _resolve_chat_api_url(
+    CHAT_PROVIDER,
+    env=os.environ,
+    yaml_config=config_yaml,
 )
 MODEL = _required_str(config_yaml, "model")
 OPENROUTER_HTTP_REFERER = "https://github.com/MikeAl832/Berangaria_bot"

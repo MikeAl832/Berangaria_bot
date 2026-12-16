@@ -185,29 +185,61 @@ async def _gemini_generate_content(client, url, payload, headers, *, label: str)
 
 
 
+_GEMINI_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "RECITATION",
+})
+
+
 def _gemini_extract_text(resp_json: dict) -> tuple[str, bool]:
     """Extract text from Gemini response.
 
     Returns ``(text, blocked)``. ``blocked=True`` means safety/policy refusal
-    (promptFeedback.blockReason or finishReason SAFETY with no usable text) —
-    not a transport or empty-model failure.
+    (promptFeedback.blockReason or a policy/safety finishReason with no usable
+    text) — not a transport or empty-model failure.
     """
-    candidates = resp_json.get("candidates") or []
-    if not candidates:
-        feedback = resp_json.get("promptFeedback") or {}
-        block_reason = feedback.get("blockReason")
+    if not isinstance(resp_json, dict):
+        return "", False
+
+    feedback = resp_json.get("promptFeedback")
+    raw_block_reason = (
+        feedback.get("blockReason") if isinstance(feedback, dict) else None
+    )
+    block_reason = ""
+    if isinstance(raw_block_reason, str):
+        cleaned = raw_block_reason.strip()
+        if cleaned and cleaned.upper() != "BLOCK_REASON_UNSPECIFIED":
+            block_reason = cleaned
+
+    candidates = resp_json.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
         if block_reason:
-            logger.warning(f"Gemini blocked request: {block_reason}")
+            logger.warning("Gemini blocked request: %s", block_reason)
             return "", True
         return "", False
 
-    candidate = candidates[0]
-    parts = (candidate.get("content") or {}).get("parts") or []
-    text_parts = [p.get("text", "") for p in parts if "text" in p]
+    candidate = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    text_parts: list[str] = []
+    if isinstance(parts, list):
+        for p in parts:
+            if not isinstance(p, dict) or p.get("thought"):
+                continue
+            part_text = p.get("text")
+            if isinstance(part_text, str):
+                text_parts.append(part_text)
     text = "".join(text_parts).strip()
-    finish_reason = (candidate.get("finishReason") or "").upper()
-    if finish_reason == "SAFETY" and not text:
-        logger.warning("Gemini blocked response: finishReason=SAFETY")
+    finish_reason = str(candidate.get("finishReason") or "").upper()
+    if finish_reason in _GEMINI_BLOCKED_FINISH_REASONS and not text:
+        logger.warning("Gemini blocked response: finishReason=%s", finish_reason)
+        return "", True
+    if block_reason and not text:
+        logger.warning("Gemini blocked request: %s", block_reason)
         return "", True
     return text, False
 

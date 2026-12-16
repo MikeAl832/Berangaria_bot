@@ -184,3 +184,62 @@ def test_record_conflict_escalates_on_streak_and_resets_on_successful_poll():
     assert pd.record_conflict(now=200.0) == (1, False)
     assert pd.record_conflict(now=205.0) == (2, False)
     assert pd.record_conflict(now=210.0) == (3, True)
+
+
+def test_heartbeat_skips_touch_loop_beat_when_exiting_on_poll_stall(
+    tmp_path, monkeypatch
+):
+    """M28: exiting on poll stall must not refresh /data/loop_heartbeat."""
+    stamp = tmp_path / "loop_heartbeat"
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", stamp)
+    pd.mark_started(bot_id=99)
+    # Remove the startup stamp so any write during the stall-exit tick is detected.
+    stamp.unlink()
+    monkeypatch.setattr(
+        pd, "_started_at", pd.snapshot().started_at - (pd.STALE_POLL_EXIT_SECONDS + 30)
+    )
+
+    exits = []
+
+    async def fake_sleep(_delay):
+        return None
+
+    asyncio.run(pd.polling_heartbeat_loop(sleep=fake_sleep, exit_fn=exits.append))
+
+    assert exits == [1]
+    assert not stamp.exists()
+
+
+def test_heartbeat_warns_when_zero_polls_completed_beyond_stale_threshold(
+    tmp_path, monkeypatch, caplog
+):
+    """M28: emit stale-poll warning at STALE_POLL_SECONDS even if 0 polls ever finished."""
+    stamp = tmp_path / "loop_heartbeat"
+    monkeypatch.setattr(pd, "LOOP_HEARTBEAT_PATH", stamp)
+    pd.mark_started(bot_id=99)
+    # 0 polls completed (last_poll_at is None), uptime between 15m warning and 30m exit.
+    monkeypatch.setattr(
+        pd, "_started_at", pd.snapshot().started_at - (pd.STALE_POLL_SECONDS + 30)
+    )
+
+    exits = []
+    ticks = 0
+
+    async def fake_sleep(_delay):
+        nonlocal ticks
+        ticks += 1
+        if ticks >= 2:
+            raise asyncio.CancelledError()
+
+    with caplog.at_level(logging.WARNING):
+        try:
+            asyncio.run(pd.polling_heartbeat_loop(sleep=fake_sleep, exit_fn=exits.append))
+        except asyncio.CancelledError:
+            pass
+
+    assert exits == []
+    assert stamp.is_file()
+    assert any(
+        r.levelno == logging.WARNING and "Polling stalled" in r.message
+        for r in caplog.records
+    )

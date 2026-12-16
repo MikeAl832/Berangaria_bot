@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 from telegram.error import BadRequest
 
-from berangaria.chat.reply_delivery import DeliveryRuntime, deliver
+from berangaria.chat.outgoing_message import DeliveredMessage
+from berangaria.chat.reply_delivery import DeliveryRuntime, deliver, deliver_multi
 
 
 class _Bot:
@@ -75,3 +76,71 @@ def test_deliver_retries_as_whole_message_reply_when_quote_is_rejected():
     assert "reply_parameters" not in bot.calls[1]
     assert bot.calls[1]["reply_to_message_id"] == 42
     assert bot.calls[1]["allow_sending_without_reply"] is True
+
+
+def test_deliver_treats_status_message_not_modified_as_already_delivered():
+    bot = _Bot()
+
+    class _Status:
+        message_id = 555
+
+        def __init__(self):
+            self.edit_calls = []
+            self.deleted = False
+
+        async def edit_text(self, text, **kwargs):
+            self.edit_calls.append((text, kwargs))
+            raise BadRequest(
+                "Message is not modified: specified new message content is the same"
+            )
+
+        async def delete(self):
+            self.deleted = True
+
+    status = _Status()
+    message_id = asyncio.run(deliver("Готовый ответ", 9, status, _runtime(bot)))
+
+    assert message_id == 555
+    assert len(status.edit_calls) == 1
+    assert status.deleted is False
+    assert bot.calls == []
+
+
+def test_deliver_multi_preserves_all_bubble_message_ids_and_partial_receipts():
+    bot = _Bot()
+
+    receipts = asyncio.run(
+        deliver_multi(
+            ["Первый бабл", "Второй бабл", "Третий бабл"],
+            9,
+            None,
+            _runtime(bot),
+            target_sid=3,
+        )
+    )
+
+    assert receipts == [
+        DeliveredMessage("Первый бабл", 701, reply_mid=9, reply_sid=3),
+        DeliveredMessage("Второй бабл", 702, reply_mid=None, reply_sid=None),
+        DeliveredMessage("Третий бабл", 703, reply_mid=None, reply_sid=None),
+    ]
+    assert bot.calls[0]["reply_to_message_id"] == 9
+    assert "reply_to_message_id" not in bot.calls[1]
+    assert "reply_to_message_id" not in bot.calls[2]
+
+
+def test_deliver_multi_partial_failure_returns_confirmed_delivered_messages():
+    class _PartialBot(_Bot):
+        async def send_message(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 2:
+                raise RuntimeError("boom on bubble 2")
+            return SimpleNamespace(message_id=800 + len(self.calls))
+
+    bot = _PartialBot()
+    receipts = asyncio.run(
+        deliver_multi(["Один", "Два", "Три"], 9, None, _runtime(bot), target_sid=1)
+    )
+
+    assert receipts == [DeliveredMessage("Один", 801, reply_mid=9, reply_sid=1)]
+    assert len(bot.calls) == 2

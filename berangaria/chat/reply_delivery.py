@@ -56,6 +56,7 @@ async def delete_turn_status(turn: Any) -> None:
         pass
     finally:
         turn.status_message = None
+        turn.status_text = None
 
 
 async def deliver(
@@ -85,6 +86,8 @@ async def deliver(
                 await status_message.edit_text(reply_html, parse_mode="HTML")
                 return status_message.message_id
             except BadRequest as error:
+                if "message is not modified" in str(error).lower():
+                    return status_message.message_id
                 logger.warning(
                     "⚠️ [yellow]Правка статуса с HTML не прошла:[/] %s",
                     error,
@@ -279,7 +282,9 @@ async def deliver_multi(
     target_mid: int | None,
     status_message: Any,
     runtime: DeliveryRuntime,
-) -> tuple[int | None, list[str]]:
+    *,
+    target_sid: int | None = None,
+) -> list[DeliveredMessage]:
     """Deliver a short bubble sequence, preserving confirmed partial delivery."""
     update = runtime.update
     context = runtime.context
@@ -298,12 +303,21 @@ async def deliver_multi(
                 await status_message.delete()
             except Exception:
                 pass
-        return None, []
+        return []
     if len(cleaned) == 1:
         message_id = await deliver(
             cleaned[0], target_mid, status_message, runtime
         )
-        return message_id, cleaned
+        if message_id is None:
+            return []
+        return [
+            DeliveredMessage(
+                text=cleaned[0],
+                message_id=message_id,
+                reply_mid=target_mid,
+                reply_sid=target_sid if target_mid is not None else None,
+            )
+        ]
 
     if status_message is not None:
         try:
@@ -313,15 +327,14 @@ async def deliver_multi(
 
     chat_id = update.effective_chat.id
     thread_id = effective_message_thread_id(update.message)
-    first_mid = None
-    delivered: list[str] = []
+    delivered: list[DeliveredMessage] = []
     slept_total = 0.0
 
     for index, text in enumerate(cleaned):
         if index > 0:
             delay = runtime.multi_message_delay_seconds(
                 text,
-                prev_text=delivered[-1],
+                prev_text=delivered[-1].text,
                 slept_total=slept_total,
             )
             if delay > 0:
@@ -334,7 +347,7 @@ async def deliver_multi(
         use_html = len(reply_html) <= 4096
         body = reply_html if use_html else reply_plain
 
-        is_first_bubble = first_mid is None
+        is_first_bubble = not delivered
 
         async def send_message(body: str, html: bool, *, attach_reply: bool = is_first_bubble):
             kwargs = {"chat_id": chat_id, "text": body}
@@ -360,17 +373,26 @@ async def deliver_multi(
                 else:
                     raise
         except Exception as error:
-            if first_mid is None:
+            if not delivered:
                 raise
             logger.error(
                 "❌ [red]Серия сообщений оборвалась после %s:[/] %s",
                 len(delivered),
                 error,
             )
-            return first_mid, delivered
+            return delivered
 
-        if first_mid is None:
-            first_mid = sent.message_id
-        delivered.append(text)
+        delivered.append(
+            DeliveredMessage(
+                text=text,
+                message_id=sent.message_id,
+                reply_mid=target_mid if is_first_bubble else None,
+                reply_sid=(
+                    target_sid
+                    if is_first_bubble and target_mid is not None
+                    else None
+                ),
+            )
+        )
 
-    return first_mid, delivered
+    return delivered

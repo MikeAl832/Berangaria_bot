@@ -181,3 +181,152 @@ def test_scheduled_slot_summarizes_quiet_chat_without_sleep(monkeypatch, tmp_pat
     assert called == [key]
     assert sleeps == []
     assert len(state.histories[key]) == 11
+
+
+def test_summarize_command_resets_chat_tokens_on_success(monkeypatch, isolated_db):
+    from types import SimpleNamespace
+
+    from berangaria.chat import handlers
+
+    key = "private_42"
+    monkeypatch.setattr(handlers, "SUMMARY_INTERVAL", 10)
+    monkeypatch.setattr(handlers, "ADMIN_MODE", False)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+
+    state.histories[key] = _history(15)
+    state.chat_tokens[key] = 30_000
+    state.api_call_count[key] = 7
+
+    async def fake_summarize(history, *, key=None):
+        return [{"role": "user", "content": "[Previous conversation summary: ok]"}] + history[-10:]
+
+    monkeypatch.setattr(handlers, "summarize_history", fake_summarize)
+
+    edits = []
+
+    class _StatusMsg:
+        async def edit_text(self, text, **kwargs):
+            edits.append(text)
+
+    async def reply_text(text, **kwargs):
+        return _StatusMsg()
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=42, type="private"),
+        effective_user=SimpleNamespace(id=42, first_name="Миша"),
+        message=SimpleNamespace(reply_text=reply_text),
+    )
+
+    asyncio.run(handlers.summarize_command(update, SimpleNamespace()))
+
+    assert len(state.histories[key]) == 11
+    assert key not in state.chat_tokens
+    assert state.api_call_count[key] == 7
+    assert any("Диалог сжат" in text for text in edits)
+
+
+def test_summarize_command_keeps_chat_tokens_when_summarization_fails(
+    monkeypatch, isolated_db
+):
+    from types import SimpleNamespace
+
+    from berangaria.chat import handlers
+
+    key = "private_42"
+    monkeypatch.setattr(handlers, "SUMMARY_INTERVAL", 10)
+    monkeypatch.setattr(handlers, "ADMIN_MODE", False)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+
+    state.histories[key] = _history(15)
+    state.chat_tokens[key] = 30_000
+
+    async def failing_summarize(history, *, key=None):
+        return history
+
+    monkeypatch.setattr(handlers, "summarize_history", failing_summarize)
+
+    edits = []
+
+    class _StatusMsg:
+        async def edit_text(self, text, **kwargs):
+            edits.append(text)
+
+    async def reply_text(text, **kwargs):
+        return _StatusMsg()
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=42, type="private"),
+        effective_user=SimpleNamespace(id=42, first_name="Миша"),
+        message=SimpleNamespace(reply_text=reply_text),
+    )
+
+    asyncio.run(handlers.summarize_command(update, SimpleNamespace()))
+
+    assert state.chat_tokens[key] == 30_000
+    assert any("Не удалось создать резюме" in text for text in edits)
+
+
+def test_clear_resets_chat_tokens_and_api_call_count(monkeypatch, isolated_db):
+    from types import SimpleNamespace
+
+    from berangaria.chat import handlers
+
+    key = "private_42"
+    monkeypatch.setattr(handlers, "ADMIN_MODE", False)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+
+    state.histories[key] = _history(3)
+    state.save_history(key)
+    state.chat_tokens[key] = 28_500
+    state.api_call_count[key] = 14
+
+    replies = []
+
+    async def reply_text(text, **kwargs):
+        replies.append(text)
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=42, type="private"),
+        effective_user=SimpleNamespace(id=42, first_name="Миша"),
+        message=SimpleNamespace(reply_text=reply_text),
+    )
+
+    asyncio.run(handlers.clear(update, SimpleNamespace()))
+
+    assert key not in state.histories
+    assert key not in state.chat_tokens
+    assert key not in state.api_call_count
+    assert replies == ["🧹 История очищена!"]
+
+
+def test_clear_preserves_counters_when_db_delete_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    from berangaria.chat import handlers
+
+    key = "private_42"
+    monkeypatch.setattr(handlers, "ADMIN_MODE", False)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+    monkeypatch.setattr(state, "delete_history", lambda _key: False)
+
+    state.histories[key] = _history(3)
+    state.chat_tokens[key] = 28_500
+    state.api_call_count[key] = 14
+
+    replies = []
+
+    async def reply_text(text, **kwargs):
+        replies.append(text)
+
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=42, type="private"),
+        effective_user=SimpleNamespace(id=42, first_name="Миша"),
+        message=SimpleNamespace(reply_text=reply_text),
+    )
+
+    asyncio.run(handlers.clear(update, SimpleNamespace()))
+
+    assert key in state.histories
+    assert state.chat_tokens[key] == 28_500
+    assert state.api_call_count[key] == 14
+    assert any("Не удалось очистить историю" in text for text in replies)

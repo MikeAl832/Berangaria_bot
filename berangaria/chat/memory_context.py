@@ -1,6 +1,7 @@
 """Build and validate long-term-memory context for chat requests."""
 
 import logging
+import math
 import re
 from collections.abc import Callable
 
@@ -156,6 +157,18 @@ def approved_recall_results(scope: str, *, search_limit: int) -> dict:
     }
 
 
+def _item_score(item: dict) -> float:
+    """Extract a finite numeric relevance score, treating None/missing as 0.0."""
+    raw = item.get("score")
+    if raw is None:
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
+
+
 def format_memory_block(
     mem_results: dict,
     query: str = "",
@@ -168,13 +181,11 @@ def format_memory_block(
     results = (mem_results or {}).get("results") or []
     if not results:
         return ""
-    results = sorted(
-        results, key=lambda item: item.get("score") or 0.0, reverse=True
-    )
+    results = sorted(results, key=_item_score, reverse=True)
     lines = []
     total = 0
     for item in results:
-        if item.get("score", 0.0) < min_score:
+        if _item_score(item) < min_score:
             continue
         fact = (item.get("memory") or "").strip()
         if not fact or not _fact_matches_query(fact, query):

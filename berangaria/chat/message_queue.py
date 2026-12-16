@@ -168,22 +168,74 @@ async def process_buffered_messages(
     safe_user_name = escape_user_text(user_name)
     message_parts = [f"[{author_kind}: {safe_user_name}] [Time: {timestamp}]"]
 
-    if first_msg.get("forward_info"):
-        message_parts.append(f"[{escape_user_text(first_msg['forward_info'])}]")
-    if first_msg.get("reply_to_name"):
-        reply_to_name = escape_user_text(first_msg["reply_to_name"])
-        reply_to_text = escape_user_text(first_msg.get("reply_to_text") or "")
-        quote_tag = (
-            "Selected quote"
-            if first_msg.get("reply_quote_selected")
-            else "Quoted message"
-        )
+    forward_infos: list[str] = []
+    reply_entries: list[tuple[str, str, bool]] = []
+    reply_messages: list[dict] = []
+    for message in messages:
+        info = message.get("forward_info")
+        if info and info not in forward_infos:
+            forward_infos.append(info)
+        if message.get("reply_to_name"):
+            reply_messages.append(message)
+            reply_entry = (
+                message["reply_to_name"],
+                message.get("reply_to_text") or "",
+                bool(message.get("reply_quote_selected")),
+            )
+            if reply_entry not in reply_entries:
+                reply_entries.append(reply_entry)
+
+    for info in forward_infos:
+        message_parts.append(f"[{escape_user_text(info)}]")
+    for raw_reply_name, raw_reply_text, is_selected in reply_entries:
+        reply_to_name = escape_user_text(raw_reply_name)
+        reply_to_text = escape_user_text(raw_reply_text)
+        quote_tag = "Selected quote" if is_selected else "Quoted message"
         message_parts.append(f"[Reply to: {reply_to_name}]")
         message_parts.append(f"[{quote_tag}: {reply_to_text}]")
 
-    combined_text = "\n".join(message["text"] for message in messages if message["text"])
+    has_mixed_forwards = (
+        len(messages) > 1
+        and bool(forward_infos)
+        and len({message.get("forward_info") or "" for message in messages}) > 1
+    )
+    has_multiple_replies = len(messages) > 1 and len(reply_entries) > 1
+
+    combined_text = "\n".join(
+        message["text"] for message in messages if message.get("text")
+    )
     if combined_text:
-        message_parts.append(f"[Message: {escape_user_text(combined_text)}]")
+        if has_mixed_forwards or has_multiple_replies:
+            rendered_lines: list[str] = []
+            for message in messages:
+                raw_text = message.get("text") or ""
+                if not raw_text:
+                    continue
+                line_prefixes: list[str] = []
+                if has_mixed_forwards and message.get("forward_info"):
+                    line_prefixes.append(
+                        f"({escape_user_text(message['forward_info'])})"
+                    )
+                if has_multiple_replies and message.get("reply_to_name"):
+                    quote_tag = (
+                        "Selected quote"
+                        if message.get("reply_quote_selected")
+                        else "Quoted message"
+                    )
+                    reply_to_name = escape_user_text(message["reply_to_name"])
+                    reply_to_text = escape_user_text(message.get("reply_to_text") or "")
+                    line_prefixes.append(
+                        f"(Reply to: {reply_to_name}; {quote_tag}: {reply_to_text})"
+                    )
+                safe_text = escape_user_text(raw_text)
+                if line_prefixes:
+                    rendered_lines.append(f"{' '.join(line_prefixes)} {safe_text}")
+                else:
+                    rendered_lines.append(safe_text)
+            rendered_body = "\n".join(rendered_lines)
+        else:
+            rendered_body = escape_user_text(combined_text)
+        message_parts.append(f"[Message: {rendered_body}]")
     else:
         empty_label = "сообщение без текста" if is_group else "без текста"
         message_parts.append(f"[Message: ({empty_label})]")
@@ -257,12 +309,16 @@ async def process_buffered_messages(
             ]
             if telegram_messages:
                 entry["telegram_messages"] = telegram_messages
-            if first_msg.get("reply_to_name"):
+            primary_reply = next(
+                (m for m in reversed(reply_messages) if m.get("reply_quote_selected")),
+                reply_messages[-1] if reply_messages else None,
+            )
+            if primary_reply is not None:
                 entry["reply_context"] = {
-                    "target_name": first_msg["reply_to_name"],
-                    "text": first_msg.get("reply_to_text") or "",
-                    "is_manual": bool(first_msg.get("reply_quote_selected")),
-                    "position": first_msg.get("reply_quote_position"),
+                    "target_name": primary_reply["reply_to_name"],
+                    "text": primary_reply.get("reply_to_text") or "",
+                    "is_manual": bool(primary_reply.get("reply_quote_selected")),
+                    "position": primary_reply.get("reply_quote_position"),
                 }
             history.append(entry)
             histories[key] = history

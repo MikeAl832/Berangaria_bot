@@ -57,6 +57,16 @@ from berangaria.chat.handlers import (
 from berangaria.core.utils import now_local, next_summary_run
 
 logger = logging.getLogger(__name__)
+_BACKGROUND_TASKS_KEY = "_berangaria_background_tasks"
+
+
+async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
+    """Cancel and await background tasks so they settle before bot shutdown."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _telegram_post_init(application: Application) -> None:
@@ -69,6 +79,13 @@ async def _telegram_post_init(application: Application) -> None:
     polling_diagnostics.mark_started(bot_id=bot_id)
     if bot is not None:
         polling_diagnostics.install_get_updates_probe(bot)
+
+
+async def _telegram_post_stop(application: Application) -> None:
+    """Cancel background tasks after PTB stops polling and before ``bot.shutdown()``."""
+    tasks = application.bot_data.pop(_BACKGROUND_TASKS_KEY, None)
+    if tasks:
+        await _cancel_background_tasks(list(tasks))
 
 
 async def _summarize_scheduled_keys(keys: list[str]) -> tuple[int, list[str]]:
@@ -304,6 +321,7 @@ def build_telegram_application() -> Application:
         .get_updates_write_timeout(60.0)
         .get_updates_pool_timeout(5.0)
         .post_init(_telegram_post_init)
+        .post_stop(_telegram_post_stop)
     )
     return builder.build()
 
@@ -424,6 +442,13 @@ def main():
     polling_heartbeat_task = loop.create_task(
         polling_diagnostics.polling_heartbeat_loop()
     )
+    background_tasks = [
+        summarization_task,
+        sticker_sync_task,
+        memory_flush_task,
+        polling_heartbeat_task,
+    ]
+    app.bot_data[_BACKGROUND_TASKS_KEY] = background_tasks
 
     try:
         # allowed_updates=ALL_TYPES — иначе Telegram НЕ присылает message_reaction.
@@ -432,15 +457,22 @@ def main():
     except KeyboardInterrupt:
         logger.info("🛑 [yellow]Получен сигнал остановки...[/]")
     finally:
-        # Graceful shutdown
-        background_tasks = [summarization_task, sticker_sync_task, memory_flush_task, polling_heartbeat_task]
-        for task in background_tasks:
-            task.cancel()
-        try:
-            if not loop.is_closed():
-                loop.run_until_complete(asyncio.gather(*background_tasks, return_exceptions=True))
-        except RuntimeError as e:
-            logger.debug(f"Не удалось дождаться фоновых задач при остановке: {e}")
+        # Graceful shutdown fallback if run_polling exited before PTB invoked post_stop
+        # (e.g. bootstrap failure before Application.start()).
+        remaining_tasks = app.bot_data.pop(_BACKGROUND_TASKS_KEY, None) or [
+            task for task in background_tasks if not task.done()
+        ]
+        if remaining_tasks:
+            for task in remaining_tasks:
+                if not task.done():
+                    task.cancel()
+            try:
+                if not loop.is_closed():
+                    loop.run_until_complete(
+                        asyncio.gather(*remaining_tasks, return_exceptions=True)
+                    )
+            except RuntimeError as e:
+                logger.debug(f"Не удалось дождаться фоновых задач при остановке: {e}")
 
         # Финальный flush историй на диск (страховка поверх write-through)
         try:

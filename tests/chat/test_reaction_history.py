@@ -170,3 +170,50 @@ def test_failed_boundary_persistence_keeps_rows_mutable(monkeypatch):
         asyncio.run(llm_client._mark_history_sent_to_provider(history, key=key))
 
     assert history[0]["provider_sent"] is False
+
+
+def test_handle_message_reaction_checks_access_on_reaction_actor_and_chat(
+    monkeypatch, isolated_db
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from telegram import ReactionTypeEmoji
+
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1, 42])
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-100])
+
+    key = state.get_history_key(-100, False, 42)
+    handlers.histories[key] = [{
+        "role": "assistant",
+        "content": "ответ в группе",
+        "mid": 77,
+        "provider_sent": False,
+    }]
+    save = Mock(return_value=True)
+    analytics_calls = []
+    monkeypatch.setattr(handlers, "save_history", save)
+    monkeypatch.setattr(
+        handlers.analytics_store,
+        "record_event",
+        lambda *args, **kwargs: analytics_calls.append((args, kwargs)),
+    )
+
+    # Update carries only message_reaction (no effective_user / effective_chat).
+    allowed_update = SimpleNamespace(
+        message_reaction=SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            user=SimpleNamespace(id=42, first_name="Миша"),
+            message_id=77,
+            old_reaction=(),
+            new_reaction=(ReactionTypeEmoji("🔥"),),
+        )
+    )
+    asyncio.run(handlers.handle_message_reaction(allowed_update, SimpleNamespace()))
+
+    assert handlers.histories[key][0]["incoming_reactions"] == [
+        {"from": "Миша", "from_id": 42, "emoji": "🔥"}
+    ]
+    save.assert_called_once_with(key)
+    assert len(analytics_calls) == 1

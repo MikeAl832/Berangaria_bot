@@ -565,3 +565,179 @@ def test_read_url_accepts_dns_resolving_to_public_ipv6(monkeypatch):
     assert _FakeClient.captured["headers"]["Host"] == "ipv6.example"
     assert _FakeClient.captured["extensions"]["sni_hostname"] == "ipv6.example"
     assert "Привет мир" in result
+
+
+# ---------- M5: case-insensitive HTTP(S) & non-HTTP scheme rejection without DNS ----------
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_host"),
+    [
+        ("HTTPS://example.com/Path", "https://93.184.216.34/Path", "example.com"),
+        ("HTTP://example.com/Test", "http://93.184.216.34/Test", "example.com"),
+        (
+            "example.com:8080/path",
+            "https://93.184.216.34:8080/path",
+            "example.com:8080",
+        ),
+    ],
+)
+def test_read_url_normalizes_case_insensitive_http_schemes(
+    monkeypatch, raw_url, expected_url, expected_host
+):
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _resolve_to(monkeypatch, "93.184.216.34")
+    _FakeClient.responses.clear()
+
+    result = tools.read_url(raw_url)
+
+    assert _FakeClient.captured["url"] == expected_url
+    assert _FakeClient.captured["headers"]["Host"] == expected_host
+    assert "Привет мир" in result
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "gopher://example.com/x",
+        "GOPHER://example.com/x",
+        "file:///etc/passwd",
+        "file:/etc/passwd",
+        "ftp://example.com/file.txt",
+        "javascript:alert(1)",
+        "javascript:123",
+    ],
+)
+def test_read_url_rejects_non_http_schemes_without_dns_lookup(monkeypatch, bad_url):
+    dns_calls = []
+
+    def fail_dns(host, port, **kw):
+        dns_calls.append((host, port))
+        raise AssertionError(f"Unexpected DNS lookup for {host!r}")
+
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.socket, "getaddrinfo", fail_dns)
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    result = tools.read_url(bad_url)
+
+    assert "отклонён" in result.lower()
+    assert "http и https" in result.lower()
+    assert dns_calls == []
+    assert _FakeClient.responses == []
+
+
+# ---------- M6: IDN / Punycode support ----------
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_host"),
+    [
+        (
+            "https://пример.рф/test",
+            "https://93.184.216.34/test",
+            "xn--e1afmkfd.xn--p1ai",
+        ),
+        (
+            "HTTPS://пример.рф:8443/test",
+            "https://93.184.216.34:8443/test",
+            "xn--e1afmkfd.xn--p1ai:8443",
+        ),
+        (
+            "пример.рф/test",
+            "https://93.184.216.34/test",
+            "xn--e1afmkfd.xn--p1ai",
+        ),
+    ],
+)
+def test_read_url_encodes_idn_to_punycode_for_dns_host_and_sni(
+    monkeypatch, raw_url, expected_url, expected_host
+):
+    dns_hosts = []
+
+    def fake_getaddrinfo(host, port, **kw):
+        dns_hosts.append(host)
+        return [
+            (tools.socket.AF_INET, tools.socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ]
+
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    result = tools.read_url(raw_url)
+
+    assert dns_hosts == ["xn--e1afmkfd.xn--p1ai", "xn--e1afmkfd.xn--p1ai"]
+    assert _FakeClient.captured["url"] == expected_url
+    assert _FakeClient.captured["headers"]["Host"] == expected_host
+    assert _FakeClient.captured["extensions"]["sni_hostname"] == "xn--e1afmkfd.xn--p1ai"
+    # Verify httpx.Request accepts the generated Host/SNI without UnicodeEncodeError.
+    req = tools.httpx.Request(
+        "GET",
+        _FakeClient.captured["url"],
+        headers=_FakeClient.captured["headers"],
+        extensions=_FakeClient.captured["extensions"],
+    )
+    assert req.headers["host"] == expected_host
+    assert "Привет мир" in result
+
+
+# ---------- M7: total read deadline during body streaming & per-request timeout cap ----------
+
+
+def test_read_body_within_limit_aborts_slow_drip_stream_at_deadline(monkeypatch):
+    clock = {"now": 100.0}
+    chunks_yielded = 0
+
+    class SlowResponse:
+        headers: ClassVar[dict[str, str]] = {"content-type": "text/html"}
+
+        def iter_bytes(self):
+            nonlocal chunks_yielded
+            for piece in (b"chunk1", b"chunk2", b"chunk3", b"chunk4"):
+                chunks_yielded += 1
+                clock["now"] += 4.0
+                yield piece
+
+    monkeypatch.setattr(tools.time, "monotonic", lambda: clock["now"])
+
+    with pytest.raises(tools.httpx.ReadTimeout, match="Total read timeout exceeded"):
+        tools._read_body_within_limit(SlowResponse(), 1024, deadline=105.0)
+
+    # Stopped immediately on the chunk that crossed the deadline, not reading the rest.
+    assert chunks_yielded == 2
+
+
+def test_read_url_aborts_slow_drip_body_and_caps_per_request_timeout(monkeypatch):
+    clock = {"now": 1000.0}
+    captured_timeouts = []
+    chunks_yielded = 0
+
+    class SlowDripResponse(_FakeResponse):
+        def iter_bytes(self):
+            nonlocal chunks_yielded
+            self.body_read = True
+            for piece in (b"<html><body>a", b"b", b"c", b"d</body></html>"):
+                chunks_yielded += 1
+                clock["now"] += 2.0
+                yield piece
+
+    class TimeoutRecordingClient(_FakeClient):
+        def stream(self, method, url, **kwargs):
+            captured_timeouts.append(kwargs.get("timeout"))
+            return SlowDripResponse(url)
+
+    monkeypatch.setattr(tools, "READ_URL_TOTAL_TIMEOUT", 3.0)
+    monkeypatch.setattr(tools.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(tools.httpx, "Client", TimeoutRecordingClient)
+    _resolve_to(monkeypatch, "93.184.216.34")
+
+    result = tools.read_url("https://example.com/slow")
+
+    assert "total read timeout exceeded" in result.lower()
+    assert chunks_yielded == 2
+    assert len(captured_timeouts) == 1
+    assert captured_timeouts[0].read <= 3.0
+    assert captured_timeouts[0].connect <= 3.0

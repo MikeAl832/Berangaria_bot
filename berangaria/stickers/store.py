@@ -149,9 +149,11 @@ def embed_texts(
     max_retries=8,
 ):
     """
-    Считает эмбеддинги для списка текстов. Пытается батчить (1 HTTP-запрос на
-    batch_size текстов — экономит дневной лимит запросов). Если батч-эндпоинт
-    отказывает, откатывается на поштучные запросы.
+    Считает эмбеддинги для списка текстов. Для одиночного текста сразу вызывает
+    :embedContent (один HTTP-запрос без фолбэка и двойного таймаута — критично
+    для интерактивного search_stickers). Для нескольких текстов пытается батчить
+    (1 HTTP-запрос на batch_size текстов — экономит дневной лимит запросов), а при
+    отказе батч-эндпоинта откатывается на поштучные запросы.
 
     sleep_between — пауза (сек) между HTTP-запросами (троттлинг под RPM/TPM).
     max_retries — сколько раз ждать на 429/503. Дефолт 8 рассчитан на массовую
@@ -160,29 +162,36 @@ def embed_texts(
     turn-lock, — поэтому search_stickers передаёт своё маленькое значение.
     Возвращает list[list[float]] той же длины и порядка, что texts.
     """
-    if not GEMINI_API_KEY:
+    if not (GEMINI_API_KEY or "").strip():
         raise RuntimeError("GEMINI_API_KEY не задан — эмбеддинги стикеров недоступны")
 
     out = []
     for i in range(0, len(texts), batch_size):
         chunk = texts[i:i + batch_size]
-        try:
-            vecs = _embed_batch_request(
-                chunk, task_type, timeout=timeout, max_retries=max_retries
-            )
-        except _RateLimited:
-            raise  # лимит, а не «батч не поддерживается» — поштучно не спасёт, чистим наверх
-        except Exception as e:
-            logger.warning(f"⚠️ batchEmbedContents не сработал ({e}); откат на поштучный режим")
-            vecs = []
-            for t in chunk:
-                vecs.append(
-                    _embed_single_request(
-                        t, task_type, timeout=timeout, max_retries=max_retries
-                    )
+        if len(chunk) == 1:
+            vecs = [
+                _embed_single_request(
+                    chunk[0], task_type, timeout=timeout, max_retries=max_retries
                 )
-                if sleep_between:
-                    time.sleep(sleep_between)
+            ]
+        else:
+            try:
+                vecs = _embed_batch_request(
+                    chunk, task_type, timeout=timeout, max_retries=max_retries
+                )
+            except _RateLimited:
+                raise  # лимит, а не «батч не поддерживается» — поштучно не спасёт, чистим наверх
+            except Exception as e:
+                logger.warning(f"⚠️ batchEmbedContents не сработал ({e}); откат на поштучный режим")
+                vecs = []
+                for t in chunk:
+                    vecs.append(
+                        _embed_single_request(
+                            t, task_type, timeout=timeout, max_retries=max_retries
+                        )
+                    )
+                    if sleep_between:
+                        time.sleep(sleep_between)
         out.extend(vecs)
         if sleep_between:
             time.sleep(sleep_between)
@@ -278,46 +287,56 @@ def ensure_collection(client=None, recreate=False):
     return client
 
 
+def _build_sticker_points(records, vecs):
+    from qdrant_client.models import PointStruct
+
+    if len(vecs) != len(records):
+        raise ValueError(
+            f"embed_texts returned {len(vecs)} vectors for {len(records)} stickers"
+        )
+    points = []
+    for r, v in zip(records, vecs, strict=True):
+        fid = r.get("filename")
+        if not fid:
+            continue
+        points.append(PointStruct(
+            id=point_id(fid),
+            vector=v,
+            payload={
+                "file_id": fid,
+                "description": r.get("description"),
+                "keywords": r.get("keywords") or [],
+                "emotion": r.get("emotion"),
+                "secondary_emotions": r.get("secondary_emotions") or [],
+                "use_cases": r.get("use_cases") or [],
+                "situation": r.get("situation"),
+                "action": r.get("action"),
+                "character": r.get("character"),
+                "franchise": r.get("franchise"),
+            },
+        ))
+    return points
+
+
 def upsert_stickers(records, client=None, batch_size=50, sleep_between=0.0, on_progress=None):
     """
     Индексирует записи стикеров (list[dict]) в Qdrant.
     Каждая запись должна содержать 'filename' (Telegram file_id) и описание.
     Возвращает число залитых точек.
     """
-    from qdrant_client.models import PointStruct
     client = ensure_collection(client)
 
     total = 0
     for i in range(0, len(records), batch_size):
         chunk = records[i:i + batch_size]
         texts = [sticker_text(r) for r in chunk]
-        vecs = embed_texts(texts, task_type="RETRIEVAL_DOCUMENT",
-                           batch_size=batch_size, sleep_between=sleep_between)
-        if len(vecs) != len(chunk):
-            raise ValueError(
-                f"embed_texts returned {len(vecs)} vectors for {len(chunk)} stickers"
-            )
-        points = []
-        for r, v in zip(chunk, vecs, strict=True):
-            fid = r.get("filename")
-            if not fid:
-                continue
-            points.append(PointStruct(
-                id=point_id(fid),
-                vector=v,
-                payload={
-                    "file_id": fid,
-                    "description": r.get("description"),
-                    "keywords": r.get("keywords") or [],
-                    "emotion": r.get("emotion"),
-                    "secondary_emotions": r.get("secondary_emotions") or [],
-                    "use_cases": r.get("use_cases") or [],
-                    "situation": r.get("situation"),
-                    "action": r.get("action"),
-                    "character": r.get("character"),
-                    "franchise": r.get("franchise"),
-                },
-            ))
+        vecs = embed_texts(
+            texts,
+            task_type="RETRIEVAL_DOCUMENT",
+            batch_size=batch_size,
+            sleep_between=sleep_between,
+        )
+        points = _build_sticker_points(chunk, vecs)
         if points:
             client.upsert(collection_name=STICKER_COLLECTION, points=points)
             total += len(points)
@@ -433,14 +452,52 @@ def sync_from_file(path, limit=None, batch_size=50, sleep_between=1.5,
     Sync Qdrant stickers collection from a catalogue file (.json or .jsonl).
       - default: upsert only missing file_ids;
       - force_all=True: re-embed every catalogue row and upsert (same point ids);
-      - recreate=True: drop the collection first (full rewrite; use on format bumps
-        so orphan stickers from an old pack are not left behind).
+      - recreate=True: verify GEMINI_API_KEY and embed all catalogue rows first,
+        then drop and recreate the collection and upsert the precomputed vectors
+        (so missing keys or Gemini failures/rate limits never wipe the live index).
     Blocking (embed + Qdrant) — call from a worker thread.
     """
     records = load_sticker_records(path)
     client = get_client()
     if recreate:
+        if not (GEMINI_API_KEY or "").strip():
+            raise RuntimeError(
+                "GEMINI_API_KEY не задан — пересоздание индекса стикеров отменено"
+            )
+        new = [r for r in records if r.get("filename")]
+        if limit:
+            new = new[:limit]
+        if not new:
+            ensure_collection(client, recreate=True)
+            return {"in_file": len(records), "already": 0, "added": 0, "total": 0}
+        point_batches = []
+        for i in range(0, len(new), batch_size):
+            chunk = new[i:i + batch_size]
+            texts = [sticker_text(r) for r in chunk]
+            vecs = embed_texts(
+                texts,
+                task_type="RETRIEVAL_DOCUMENT",
+                batch_size=batch_size,
+                sleep_between=sleep_between,
+            )
+            point_batches.append(_build_sticker_points(chunk, vecs))
         ensure_collection(client, recreate=True)
+        added = 0
+        done = 0
+        for batch in point_batches:
+            if batch:
+                client.upsert(collection_name=STICKER_COLLECTION, points=batch)
+                added += len(batch)
+            done += len(batch)
+            if on_progress:
+                on_progress(min(done, len(new)), len(new))
+        return {
+            "in_file": len(records),
+            "already": 0,
+            "added": added,
+            "total": collection_count(client),
+        }
+
     already = collection_count(client)
     if force_all:
         ensure_collection(client)  # создать, если нет; существующие точки перезапишем upsert'ом

@@ -1988,3 +1988,447 @@ def test_memory_rerank_fallback_reuses_filtered_mem0_results(monkeypatch, isolat
     assert outcome is TurnOutcome.DELIVERED
     assert filter_calls == 1
     assert "Миша использует редактор Helix" in posts[0]["messages"][-1]["content"]
+
+
+def test_null_content_with_full_debug_logs_does_not_crash_log_response(
+    monkeypatch, isolated_db
+):
+    posts = []
+    response = _Response(200, {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": None}}],
+        "usage": {},
+    })
+    monkeypatch.setattr(llm_client, "FULL_DEBUG_LOGS", True)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [response]),
+    )
+    key = "group_-100"
+    history = [{"role": "user", "content": "[Message: фоновый чат]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, False,
+    ))
+
+    assert outcome is TurnOutcome.SILENT
+    assert len(posts) == 1
+    assert bot.messages == []
+
+
+def test_null_total_tokens_does_not_poison_chat_tokens_on_next_turn(
+    monkeypatch, isolated_db
+):
+    posts = []
+    responses = [
+        _Response(200, {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "первый"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": None},
+        }),
+        _Response(200, {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "второй"}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+        }),
+    ]
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses),
+    )
+    key = "private_null_tokens"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    state.chat_tokens.pop(key, None)
+
+    first = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+    assert first is TurnOutcome.DELIVERED
+    assert state.chat_tokens[key] == 0
+
+    history.append({"role": "user", "content": "[Message: ещё]", "sid": 2, "mid": 11})
+    second = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+    assert second is TurnOutcome.DELIVERED
+    assert state.chat_tokens[key] == 135
+
+
+def test_duplicate_terminal_reply_in_one_batch_keeps_first_and_valid_trace(
+    monkeypatch, isolated_db
+):
+    posts = []
+    response = _Response(200, {
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_first",
+                        "type": "function",
+                        "function": {
+                            "name": "reply_to_message",
+                            "arguments": '{"id": 1, "text": "Первый ответ."}',
+                        },
+                    },
+                    {
+                        "id": "call_dup",
+                        "type": "function",
+                        "function": {
+                            "name": "reply_to_message",
+                            "arguments": '{"id": 1, "text": "Второй лишний."}',
+                        },
+                    },
+                ],
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [response]),
+    )
+    key = "private_dup_reply"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert [m["text"] for m in bot.messages] == ["Первый ответ"]
+    trace = history[-1]["provider_messages"]
+    _assert_valid_provider_trace(trace)
+    by_id = {m["tool_call_id"]: m["content"] for m in trace if m["role"] == "tool"}
+    assert "Ответ доставлен в Telegram" in by_id["call_first"]
+    assert "повторный reply_to_message" in by_id["call_dup"]
+
+
+def test_sticker_then_reply_in_one_batch_refuses_reply_and_delivers_only_sticker(
+    monkeypatch, isolated_db
+):
+    from berangaria.tools import dispatch as tool_handlers
+
+    class _StickerBot(_SuccessfulBot):
+        def __init__(self):
+            super().__init__()
+            self.stickers = []
+
+        async def send_sticker(self, **kwargs):
+            self.stickers.append(kwargs)
+
+    posts = []
+    response = _Response(200, {
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_sticker",
+                        "type": "function",
+                        "function": {
+                            "name": "send_sticker",
+                            "arguments": '{"query": "ирония"}',
+                        },
+                    },
+                    {
+                        "id": "call_reply",
+                        "type": "function",
+                        "function": {
+                            "name": "reply_to_message",
+                            "arguments": '{"id": 1, "text": "Лишний текст"}',
+                        },
+                    },
+                ],
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(tool_handlers, "STICKER_ENABLED", True)
+    monkeypatch.setattr(
+        tool_handlers,
+        "search_stickers",
+        lambda q, n=None: [{"file_id": "stk-1", "description": "ухмылка", "emotion": "ирония", "score": 0.9}],
+    )
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [response]),
+    )
+    key = "private_sticker_mutex"
+    history = [{"role": "user", "content": "[Message: ха]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _StickerBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(bot.stickers) == 1
+    assert bot.messages == []
+    trace = history[-1]["provider_messages"]
+    _assert_valid_provider_trace(trace)
+    by_id = {m["tool_call_id"]: m["content"] for m in trace if m["role"] == "tool"}
+    assert "Стикер отправлен" in by_id["call_sticker"]
+    assert "Стикер уже отправлен" in by_id["call_reply"]
+
+
+@pytest.mark.parametrize(
+    ("mentioned", "expected_outcome"),
+    [(False, TurnOutcome.SILENT), (True, TurnOutcome.FAILED)],
+)
+def test_rejected_duplicate_reaction_with_empty_reply_is_not_delivered(
+    monkeypatch, isolated_db, mentioned, expected_outcome
+):
+    posts = []
+    responses = [
+        _tool_call_response("react_to_message", '{"emoji": "🔥", "id": 1}'),
+        _Response(200, {
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": ""}}],
+            "usage": {},
+        }),
+    ]
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses),
+    )
+    key = f"group_dup_react_{mentioned}"
+    history = [
+        {"role": "user", "content": "[Message: шутка]", "sid": 1, "mid": 10},
+        {
+            "role": "assistant",
+            "content": "",
+            "reactions": [{"emoji": "🤡", "on_mid": 10, "on_sid": 1, "on": "шутка"}],
+        },
+    ]
+    state.histories[key] = history
+    bot = _ReactingBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, mentioned,
+    ))
+
+    assert outcome is expected_outcome
+    assert bot.reactions == []
+    assert bot.messages == []
+    assert len(history) == 2
+
+
+def test_rejected_duplicate_reaction_with_empty_terminal_reply_is_not_delivered(
+    monkeypatch, isolated_db
+):
+    posts = []
+    responses = [
+        _tool_call_response("react_to_message", '{"emoji": "🔥", "id": 1}'),
+        _tool_call_response("reply_to_message", '{"id": 1, "text": ""}'),
+    ]
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses),
+    )
+    key = "group_dup_react_empty_reply"
+    history = [
+        {"role": "user", "content": "[Message: шутка]", "sid": 1, "mid": 10},
+        {
+            "role": "assistant",
+            "content": "",
+            "reactions": [{"emoji": "🤡", "on_mid": 10, "on_sid": 1, "on": "шутка"}],
+        },
+    ]
+    state.histories[key] = history
+    bot = _ReactingBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, False,
+    ))
+
+    assert outcome is TurnOutcome.SILENT
+    assert bot.reactions == []
+    assert len(history) == 2
+
+
+def test_dm_streaming_syncs_status_text_and_handles_message_not_modified(
+    monkeypatch, isolated_db
+):
+    from berangaria.tools import dispatch as tool_handlers
+
+    class _StrictStatusMessage:
+        message_id = 505
+
+        def __init__(self, initial_text: str):
+            self.text = initial_text
+            self.edits = []
+            self.deleted = False
+
+        async def edit_text(self, text, **kwargs):
+            if text == self.text:
+                raise BadRequest("Message is not modified")
+            self.text = text
+            self.edits.append(text)
+
+        async def delete(self):
+            self.deleted = True
+
+    class _StatusUpdate(_Update):
+        def __init__(self):
+            super().__init__()
+            self.status_messages = []
+
+            async def _reply_text(text, **kwargs):
+                msg = _StrictStatusMessage(text)
+                self.status_messages.append(msg)
+                return msg
+
+            self.message.reply_text = _reply_text
+
+    round_num = 0
+
+    async def fake_stream(client, url, *, payload, headers, on_content):
+        nonlocal round_num
+        round_num += 1
+        if round_num == 1:
+            return StreamedCompletionResponse(
+                status_code=200,
+                data={
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_s1",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": '{"query": "раз"}'},
+                            }],
+                        },
+                    }],
+                    "usage": {},
+                },
+            )
+        if round_num == 2:
+            await on_content("Проверяю ещё детали")
+            return StreamedCompletionResponse(
+                status_code=200,
+                data={
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Проверяю ещё детали",
+                            "tool_calls": [{
+                                "id": "call_s2",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": '{"query": "два"}'},
+                            }],
+                        },
+                    }],
+                    "usage": {},
+                },
+            )
+        await on_content("Готовый ответ")
+        return StreamedCompletionResponse(
+            status_code=200,
+            data={
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Готовый ответ"},
+                }],
+                "usage": {},
+            },
+        )
+
+    monkeypatch.setattr(
+        tool_handlers,
+        "web_search",
+        lambda query, max_results=5, timelimit=None, region="ru-ru": "1. факт",
+    )
+    monkeypatch.setattr(llm_client, "stream_chat_completion", fake_stream)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", True)
+    monkeypatch.setattr(llm_client, "STREAM_UPDATE_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(llm_client, "STREAM_PREVIEW_MIN_CHARS", 1)
+    monkeypatch.setattr(memory_store, "memory", None)
+    key = "private_status_sync"
+    history = [{"role": "user", "content": "[Message: найди]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    update = _StatusUpdate()
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(update.status_messages) == 1
+    status = update.status_messages[0]
+    assert status.edits == [
+        "Проверяю ещё детали",
+        "🔍 Секунду...",
+        "Готовый ответ",
+    ]
+    assert status.deleted is False
+    assert bot.messages == []
+    assert history[-1]["mid"] == 505
+
+
+def test_plain_send_messages_and_auto_bubbles_persist_all_bubble_mids(
+    monkeypatch, isolated_db
+):
+    posts = []
+    responses = [
+        _tool_call_response("send_messages", '{"messages": ["Первый бабл", "Второй бабл"]}'),
+        _Response(200, {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "Авто первый бабл.\n\nАвто второй бабл.",
+                },
+            }],
+            "usage": {},
+        }),
+    ]
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client, "_multi_message_delay_seconds", lambda *a, **kw: 0)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses),
+    )
+    key = "private_multi_mids"
+    history = [{"role": "user", "content": "[Message: раз]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _AddressedBot()
+
+    first = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+    assert first is TurnOutcome.DELIVERED
+    assert history[-1]["mid"] == 701
+    assert history[-1]["telegram_messages"] == [
+        {"text": "Первый бабл", "mid": 701, "reply_mid": 10, "reply_sid": 1},
+        {"text": "Второй бабл", "mid": 702, "reply_mid": None, "reply_sid": None},
+    ]
+
+    history.append({"role": "user", "content": "[Message: два]", "sid": 2, "mid": 11})
+    second_update = _Update()
+    second_update.message.message_id = 11
+    second = asyncio.run(llm_client.send_llm_request(
+        second_update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+    assert second is TurnOutcome.DELIVERED
+    assert history[-1]["mid"] == 703
+    assert history[-1]["telegram_messages"] == [
+        {"text": "Авто первый бабл", "mid": 703, "reply_mid": 11, "reply_sid": 2},
+        {"text": "Авто второй бабл", "mid": 704, "reply_mid": None, "reply_sid": None},
+    ]

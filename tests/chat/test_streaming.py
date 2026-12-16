@@ -7,6 +7,7 @@ import pytest
 from berangaria.chat import llm_client
 from berangaria.chat.streaming import (
     IncompleteSSEError,
+    StreamedCompletionResponse,
     TelegramStreamPreview,
     _safe_error_value,
     provider_error_status,
@@ -624,3 +625,74 @@ def test_shared_error_helpers_deduplicated_and_clamped():
     assert provider_error_status({"code": 700}) == 502
     assert provider_error_status({"code": "bad"}) == 502
     assert provider_error_status({}) == 502
+
+
+def test_stream_http_429_json_error_preserves_structured_diagnostics():
+    body = json.dumps({
+        "id": "gen-stream-429",
+        "error": {
+            "code": 429,
+            "message": "Rate limit exceeded",
+            "metadata": {
+                "error_type": "rate_limit_exceeded",
+                "provider_code": "rate_limited",
+            },
+        },
+    }).encode("utf-8")
+    response = _StreamResponse([], status_code=429, body=body)
+
+    result = asyncio.run(stream_chat_completion(
+        _Client(response),
+        "https://openrouter.ai/api/v1/chat/completions",
+        payload={},
+        headers={},
+    ))
+
+    summary = llm_client._provider_error_summary(result)
+    assert result.status_code == 429
+    assert result.data["id"] == "gen-stream-429"
+    assert summary == {
+        "generation_id": "gen-stream-429",
+        "error_type": "rate_limit_exceeded",
+        "provider_code": "rate_limited",
+        "message": "Rate limit exceeded",
+    }
+
+
+def test_streamed_response_json_parses_text_fallback_only_for_json_objects():
+    parsed = StreamedCompletionResponse(
+        status_code=429,
+        text='{"id": "gen-fallback", "error": {"message": "slow down"}}',
+    )
+    assert parsed.json() == {
+        "id": "gen-fallback",
+        "error": {"message": "slow down"},
+    }
+    assert StreamedCompletionResponse(status_code=500, text="plain text").json() == {}
+    assert StreamedCompletionResponse(status_code=500, text="[1, 2]").json() == {}
+
+
+def test_private_status_preview_updates_turn_status_text_for_later_banner_restore():
+    from berangaria.tools.dispatch import ToolTurn, _show_status
+
+    update, context = _Update("private"), _Context()
+    status = _StatusMessage()
+    turn = ToolTurn()
+    turn.status_message = status
+    turn.status_text = "🔍 Секунду..."
+    preview = TelegramStreamPreview(
+        update,
+        context,
+        status_message=status,
+        turn=turn,
+        interval_seconds=0,
+        min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Промежуточный текст"))
+    assert turn.status_text == "Промежуточный текст"
+    assert status.edits == ["Промежуточный текст"]
+
+    asyncio.run(_show_status(turn, update, "🔍 Секунду..."))
+    assert turn.status_text == "🔍 Секунду..."
+    assert status.edits == ["Промежуточный текст", "🔍 Секунду..."]

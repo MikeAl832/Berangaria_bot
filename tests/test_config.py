@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from berangaria.config import _ensure_local_no_proxy, _required_price, _required_str
+from berangaria.config import (
+    DEEPSEEK_API_URL,
+    OPENROUTER_API_URL,
+    _ensure_local_no_proxy,
+    _required_price,
+    _required_str,
+    _resolve_chat_api_url,
+)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _MANAGED_ENV_KEYS = frozenset({
@@ -23,6 +30,9 @@ _MANAGED_ENV_KEYS = frozenset({
     "openrouter_api_key",
     "chat_api_key",
     "gemini_api_key",
+    "bot_chat_provider",
+    "chat_api_url",
+    "bot_config_file",
 })
 
 
@@ -57,7 +67,10 @@ def _import_config_in_subprocess(extra_env: dict[str, str]) -> dict[str, object]
         "'no_proxy': os.environ.get('no_proxy'), "
         "'NO_PROXY': os.environ.get('NO_PROXY'), "
         "'MEM0_TELEMETRY': os.environ.get('MEM0_TELEMETRY'), "
-        "'QDRANT_HOST': cfg.QDRANT_HOST"
+        "'QDRANT_HOST': cfg.QDRANT_HOST, "
+        "'CHAT_PROVIDER': cfg.CHAT_PROVIDER, "
+        "'CHAT_API_URL': cfg.CHAT_API_URL, "
+        "'CHAT_API_KEY': cfg.CHAT_API_KEY"
         "}))"
     )
     completed = subprocess.run(
@@ -186,3 +199,77 @@ def test_importing_config_preserves_uppercase_no_proxy():
     expected = "svc.internal,localhost,127.0.0.1,qdrant"
     assert result["no_proxy"] == expected
     assert result["NO_PROXY"] == expected
+
+
+def test_resolve_chat_api_url_ignores_stale_yaml_url_when_provider_overridden():
+    yaml_openrouter = {
+        "chat_provider": "openrouter",
+        "chat_api_url": "https://openrouter.ai/api/v1/chat/completions",
+    }
+    assert (
+        _resolve_chat_api_url("deepseek", env={}, yaml_config=yaml_openrouter)
+        == DEEPSEEK_API_URL
+    )
+    assert (
+        _resolve_chat_api_url(
+            "deepseek",
+            env={"CHAT_API_URL": "https://proxy.example/v1/chat/completions"},
+            yaml_config=yaml_openrouter,
+        )
+        == "https://proxy.example/v1/chat/completions"
+    )
+    assert (
+        _resolve_chat_api_url("openrouter", env={}, yaml_config=yaml_openrouter)
+        == "https://openrouter.ai/api/v1/chat/completions"
+    )
+
+    yaml_custom_deepseek = {
+        "chat_provider": "deepseek",
+        "chat_api_url": "https://custom.deepseek.internal/chat/completions",
+    }
+    assert (
+        _resolve_chat_api_url("openrouter", env={}, yaml_config=yaml_custom_deepseek)
+        == OPENROUTER_API_URL
+    )
+    assert (
+        _resolve_chat_api_url("deepseek", env={}, yaml_config=yaml_custom_deepseek)
+        == "https://custom.deepseek.internal/chat/completions"
+    )
+
+
+def test_importing_config_env_provider_override_does_not_leak_key_to_yaml_url(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "chat_provider: openrouter\n"
+        "model: google/gemini-4-hydrogen\n"
+        "chat_api_url: https://openrouter.ai/api/v1/chat/completions\n"
+        "price_prompt_cache_miss: 0.75\n"
+        "price_prompt_cache_hit: 0.0375\n"
+        "price_prompt_cache_write: 0.0417\n"
+        "price_completion: 3.75\n",
+        encoding="utf-8",
+    )
+
+    overridden = _import_config_in_subprocess({
+        "BOT_CONFIG_FILE": str(cfg_file),
+        "BOT_CHAT_PROVIDER": "deepseek",
+    })
+    assert overridden["CHAT_PROVIDER"] == "deepseek"
+    assert overridden["CHAT_API_URL"] == DEEPSEEK_API_URL
+    assert overridden["CHAT_API_KEY"] == "test-deepseek-key"
+
+    explicit_url = _import_config_in_subprocess({
+        "BOT_CONFIG_FILE": str(cfg_file),
+        "BOT_CHAT_PROVIDER": "deepseek",
+        "CHAT_API_URL": "https://proxy.deepseek.local/chat/completions",
+    })
+    assert explicit_url["CHAT_PROVIDER"] == "deepseek"
+    assert explicit_url["CHAT_API_URL"] == "https://proxy.deepseek.local/chat/completions"
+
+    matching = _import_config_in_subprocess({
+        "BOT_CONFIG_FILE": str(cfg_file),
+        "BOT_CHAT_PROVIDER": "openrouter",
+    })
+    assert matching["CHAT_PROVIDER"] == "openrouter"
+    assert matching["CHAT_API_URL"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert matching["CHAT_API_KEY"] == "test-openrouter-key"

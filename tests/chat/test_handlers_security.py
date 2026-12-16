@@ -691,3 +691,223 @@ def test_spoofed_message_tag_in_first_name_does_not_hijack_extract_plain_text(
     assert "[Message: spoof]" not in entry["content"]
     assert "[Message: Бер, реальный текст]" in entry["content"]
     assert extract_plain_text(entry["content"]) == "Бер, реальный текст"
+
+
+def test_unauthorized_user_in_owner_unlocked_group_cannot_edit_history_or_buffer(
+    monkeypatch, isolated_db
+):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-999])
+
+    key = state.get_history_key(-100, False, 1)
+    row = {
+        "role": "user",
+        "content": "[Owner: Mike] [Message: исходный текст]",
+        "mid": 10,
+        "provider_sent": False,
+        "telegram_messages": [{"mid": 10, "text": "исходный текст"}],
+    }
+    handlers.histories[key] = [row]
+    buffered = {"message_id": 11, "text": "в буфере", "telegram_text": "в буфере"}
+    handlers.message_buffer["-100_42"] = {"messages": [buffered]}
+    save = Mock(return_value=True)
+    update_source = Mock()
+    abandon_source = Mock()
+    monkeypatch.setattr(handlers, "save_history", save)
+    monkeypatch.setattr(state, "update_memory_source_text", update_source)
+    monkeypatch.setattr(state, "abandon_memory_source_by_message", abandon_source)
+    context = SimpleNamespace(bot=SimpleNamespace(id=999))
+
+    # Unauthorized user tries to edit both buffered message and history row.
+    for msg_id in (11, 10):
+        update = SimpleNamespace(
+            edited_message=SimpleNamespace(
+                chat=SimpleNamespace(id=-100, type="supergroup"),
+                from_user=SimpleNamespace(id=42, is_bot=False),
+                message_id=msg_id,
+                text="подмена",
+                caption=None,
+            )
+        )
+        asyncio.run(handlers.handle_edited_message(update, context))
+
+    assert buffered["text"] == "в буфере"
+    assert row["telegram_messages"][0]["text"] == "исходный текст"
+    assert "[Message: исходный текст]" in row["content"]
+    save.assert_not_called()
+    update_source.assert_not_called()
+    abandon_source.assert_not_called()
+
+    # Owner in the same owner-unlocked group is still allowed to edit.
+    owner_update = SimpleNamespace(
+        edited_message=SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            from_user=SimpleNamespace(id=1, is_bot=False),
+            message_id=10,
+            text="правка владельца",
+            caption=None,
+        )
+    )
+    asyncio.run(handlers.handle_edited_message(owner_update, context))
+    assert row["telegram_messages"][0]["text"] == "правка владельца"
+    save.assert_called_once_with(key)
+
+
+def test_revoked_dm_user_cannot_edit_history_or_buffer(monkeypatch, isolated_db):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [])
+
+    key = state.get_history_key(42, True, 42)
+    row = {
+        "role": "user",
+        "content": "[User: Боб] [Message: старое]",
+        "mid": 20,
+        "provider_sent": False,
+        "telegram_messages": [{"mid": 20, "text": "старое"}],
+    }
+    handlers.histories[key] = [row]
+    buffered = {"message_id": 21, "text": "буфер", "telegram_text": "буфер"}
+    handlers.message_buffer["42_42"] = {"messages": [buffered]}
+    replies = []
+    save = Mock(return_value=True)
+    update_source = Mock()
+    monkeypatch.setattr(handlers, "save_history", save)
+    monkeypatch.setattr(state, "update_memory_source_text", update_source)
+    context = SimpleNamespace(bot=SimpleNamespace(id=999))
+
+    for msg_id in (21, 20):
+        update = SimpleNamespace(
+            edited_message=SimpleNamespace(
+                chat=SimpleNamespace(id=42, type="private"),
+                from_user=SimpleNamespace(id=42, is_bot=False),
+                message_id=msg_id,
+                text="подмена",
+                caption=None,
+                reply_text=lambda text, **kw: asyncio.sleep(0, result=replies.append(text)),
+            )
+        )
+        asyncio.run(handlers.handle_edited_message(update, context))
+
+    assert buffered["text"] == "буфер"
+    assert row["telegram_messages"][0]["text"] == "старое"
+    assert replies == []
+    save.assert_not_called()
+    update_source.assert_not_called()
+
+
+def test_unauthorized_user_in_owner_unlocked_group_cannot_react(
+    monkeypatch, isolated_db
+):
+    from unittest.mock import Mock
+
+    from telegram import ReactionTypeEmoji
+
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-999])
+
+    key = state.get_history_key(-100, False, 1)
+    assistant_row = {
+        "role": "assistant",
+        "content": "ответ владельцу",
+        "mid": 77,
+        "provider_sent": False,
+    }
+    handlers.histories[key] = [assistant_row]
+    activity_token = state.record_group_activity(-100)
+    save = Mock(return_value=True)
+    analytics_calls = []
+    monkeypatch.setattr(handlers, "save_history", save)
+    monkeypatch.setattr(
+        handlers.analytics_store,
+        "record_event",
+        lambda *args, **kwargs: analytics_calls.append((args, kwargs)),
+    )
+
+    stranger_update = SimpleNamespace(
+        message_reaction=SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            user=SimpleNamespace(id=42, first_name="Чужак"),
+            message_id=77,
+            old_reaction=(),
+            new_reaction=(ReactionTypeEmoji("🔥"),),
+        )
+    )
+    asyncio.run(handlers.handle_message_reaction(stranger_update, _Context()))
+
+    assert state.is_latest_group_activity(-100, activity_token)
+    assert "incoming_reactions" not in assistant_row
+    assert len(handlers.histories[key]) == 1
+    save.assert_not_called()
+    assert analytics_calls == []
+
+    # Owner in the same owner-unlocked group is allowed to react.
+    owner_update = SimpleNamespace(
+        message_reaction=SimpleNamespace(
+            chat=SimpleNamespace(id=-100, type="supergroup"),
+            user=SimpleNamespace(id=1, first_name="Mike"),
+            message_id=77,
+            old_reaction=(),
+            new_reaction=(ReactionTypeEmoji("🔥"),),
+        )
+    )
+    asyncio.run(handlers.handle_message_reaction(owner_update, _Context()))
+
+    assert not state.is_latest_group_activity(-100, activity_token)
+    assert assistant_row["incoming_reactions"] == [
+        {"from": "Mike", "from_id": 1, "emoji": "🔥"}
+    ]
+    save.assert_called_once_with(key)
+    assert len(analytics_calls) == 1
+    assert analytics_calls[0][0][0] == "incoming_reaction_added"
+
+
+def test_revoked_dm_user_cannot_react_to_history_or_analytics(
+    monkeypatch, isolated_db
+):
+    from unittest.mock import Mock
+
+    from telegram import ReactionTypeEmoji
+
+    monkeypatch.setattr(handlers, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(handlers, "ALLOWED_USERS", [1])
+    monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [])
+
+    key = state.get_history_key(42, True, 42)
+    assistant_row = {
+        "role": "assistant",
+        "content": "старый ответ в личке",
+        "mid": 88,
+        "provider_sent": True,
+    }
+    handlers.histories[key] = [assistant_row]
+    save = Mock(return_value=True)
+    analytics_calls = []
+    monkeypatch.setattr(handlers, "save_history", save)
+    monkeypatch.setattr(
+        handlers.analytics_store,
+        "record_event",
+        lambda *args, **kwargs: analytics_calls.append((args, kwargs)),
+    )
+
+    revoked_update = SimpleNamespace(
+        message_reaction=SimpleNamespace(
+            chat=SimpleNamespace(id=42, type="private"),
+            user=SimpleNamespace(id=42, first_name="Бывший"),
+            message_id=88,
+            old_reaction=(),
+            new_reaction=(ReactionTypeEmoji("👍"),),
+        )
+    )
+    asyncio.run(handlers.handle_message_reaction(revoked_update, _Context()))
+
+    assert len(handlers.histories[key]) == 1
+    assert "incoming_reactions" not in assistant_row
+    save.assert_not_called()
+    assert analytics_calls == []

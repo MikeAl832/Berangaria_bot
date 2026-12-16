@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import socket
 import time
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -31,6 +32,8 @@ READ_URL_TOTAL_TIMEOUT = 30.0
 
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_PREFIX = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_HOST_PORT_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+:\d+(?:[/?#]|$)")
 
 
 def _check_rate_limit() -> bool:
@@ -204,6 +207,38 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
+def _normalize_url_scheme(url: str) -> str:
+    """Prepend https:// only for bare host/path strings; preserve/lowercase explicit schemes."""
+    match = _SCHEME_RE.match(url)
+    if match:
+        if not url.startswith("://", match.end() - 1) and _HOST_PORT_RE.match(url):
+            return "https://" + url
+        scheme = match.group(0)[:-1].lower()
+        if scheme in {"http", "https"}:
+            return scheme + url[match.end() - 1 :]
+        return url
+    return "https://" + url
+
+
+def _ascii_hostname(hostname: str) -> str:
+    """Convert an internationalized domain name to ASCII Punycode (IDNA)."""
+    stripped = hostname.rstrip(".")
+    if not stripped:
+        raise ValueError("Некорректное имя хоста в URL.")
+    try:
+        ipaddress.ip_address(stripped.split("%", 1)[0])
+        return hostname
+    except ValueError:
+        pass
+    try:
+        ascii_host = hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError("Некорректное имя хоста в URL.") from exc
+    if not ascii_host:
+        raise ValueError("Некорректное имя хоста в URL.")
+    return ascii_host
+
+
 def _validate_public_url(url: str) -> str:
     """Reject URLs targeting non-HTTP schemes, credentials, or private/local IPs.
 
@@ -227,9 +262,10 @@ def _validate_public_url(url: str) -> str:
         literal = ipaddress.ip_address(parsed.hostname.split("%", 1)[0])
         addresses = [str(literal)]
     except ValueError:
+        ascii_host = _ascii_hostname(parsed.hostname)
         try:
             addr_info = socket.getaddrinfo(
-                parsed.hostname, port, type=socket.SOCK_STREAM
+                ascii_host, port, type=socket.SOCK_STREAM
             )
         except socket.gaierror as exc:
             raise ValueError("Не удалось определить адрес сайта.") from exc
@@ -248,24 +284,39 @@ def _validate_public_url(url: str) -> str:
 
 
 def _pinned_request_args(url: str, validated_ip: str) -> tuple[str, dict[str, str]]:
-    """Connect directly to the validated IP while preserving Host/SNI."""
+    """Connect directly to the validated IP while preserving ASCII Host/SNI."""
     parsed = urlparse(url)
-    host_header = parsed.netloc.split("@", 1)[-1]
+    hostname = parsed.hostname or ""
+    try:
+        host_ip = ipaddress.ip_address(hostname.split("%", 1)[0])
+        host_for_header = f"[{hostname}]" if host_ip.version == 6 else hostname
+    except ValueError:
+        host_for_header = _ascii_hostname(hostname)
+    host_header = f"{host_for_header}:{parsed.port}" if parsed.port else host_for_header
     ip = ipaddress.ip_address(validated_ip)
     literal = f"[{validated_ip}]" if ip.version == 6 else validated_ip
     netloc = f"{literal}:{parsed.port}" if parsed.port else literal
     return urlunparse(parsed._replace(netloc=netloc)), {"Host": host_header}
 
 
-def _read_body_within_limit(response, max_bytes: int) -> bytes:
-    """Stream response body while enforcing a strict byte ceiling."""
+def _read_body_within_limit(
+    response,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+) -> bytes:
+    """Stream response body while enforcing strict byte and time ceilings."""
     declared = response.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > max_bytes:
         raise ValueError(
             f"Страница слишком большая ({int(declared) // 1024} КБ)."
         )
+    if deadline is not None and time.monotonic() > deadline:
+        raise httpx.ReadTimeout("Total read timeout exceeded")
     body = bytearray()
     for piece in response.iter_bytes():
+        if deadline is not None and time.monotonic() > deadline:
+            raise httpx.ReadTimeout("Total read timeout exceeded")
         body.extend(piece)
         if len(body) > max_bytes:
             raise ValueError(
@@ -322,15 +373,27 @@ def _direct_read_url(url: str, *, max_chars: int = READ_URL_MAX_CHARS) -> str:
         timeout=timeout, follow_redirects=False, headers=headers
     ) as client:
         for _ in range(MAX_URL_REDIRECTS + 1):
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return "Превышено общее время чтения страницы."
             validated_ip = _validate_public_url(url)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "Превышено общее время чтения страницы."
             request_url, host_header = _pinned_request_args(url, validated_ip)
+            sni_hostname = _ascii_hostname(urlparse(url).hostname or "")
+            per_request_timeout = httpx.Timeout(
+                connect=min(5.0, remaining),
+                read=min(10.0, remaining),
+                write=min(10.0, remaining),
+                pool=min(5.0, remaining),
+            )
             with client.stream(
                 "GET",
                 request_url,
                 headers=host_header,
-                extensions={"sni_hostname": urlparse(url).hostname},
+                extensions={"sni_hostname": sni_hostname},
+                timeout=per_request_timeout,
             ) as r:
                 status_code = getattr(r, "status_code", 200)
                 location = r.headers.get("location")
@@ -345,7 +408,9 @@ def _direct_read_url(url: str, *, max_chars: int = READ_URL_MAX_CHARS) -> str:
                         "Это не текстовая страница "
                         f"(тип: {content_type or 'неизвестен'})."
                     )
-                raw_body = _read_body_within_limit(r, READ_URL_MAX_BYTES)
+                raw_body = _read_body_within_limit(
+                    r, READ_URL_MAX_BYTES, deadline=deadline
+                )
                 encoding = getattr(r, "encoding", None) or "utf-8"
             break
         else:
@@ -390,8 +455,7 @@ def read_url(url: str, max_chars: int = READ_URL_MAX_CHARS) -> str:
     url = (url or "").strip()
     if not url:
         return "Пустой URL."
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    url = _normalize_url_scheme(url)
 
     try:
         # Security boundary: always validate scheme, credentials, and public IP first.

@@ -767,3 +767,38 @@ def test_summary_and_chat_event_do_not_leak_into_memory_context(
     )
     assert "Бер: В логе написано [Event: timeout]" in dialogue
     assert "Бер: [Previous conversation summary: цитата бота]" in dialogue
+
+
+def test_format_memory_block_handles_none_and_missing_scores():
+    from berangaria.chat import memory_context
+
+    results = {
+        "results": [
+            {"memory": "Миша использует Helix", "score": None},
+            {"memory": "Миша использует Fedora", "score": 0.85},
+            {"memory": "Миша пьёт кофе"},
+            {"memory": "Миша любит Python", "score": "invalid"},
+        ]
+    }
+
+    formatted = memory_context.format_memory_block(
+        results,
+        min_score=0.3,
+        max_chars=500,
+        search_limit=10,
+    )
+    assert formatted == "- Миша использует Fedora"
+
+    all_none = {"results": [{"memory": "Факт без скора", "score": None}]}
+    assert (
+        memory_context.format_memory_block(
+            all_none, min_score=0.3, max_chars=500, search_limit=10
+        )
+        == ""
+    )
+    assert (
+        memory_context.format_memory_block(
+            all_none, min_score=0.0, max_chars=500, search_limit=10
+        )
+        == "- Факт без скора"
+    )

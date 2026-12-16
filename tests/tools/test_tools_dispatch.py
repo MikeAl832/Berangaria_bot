@@ -432,14 +432,75 @@ def test_handle_send_messages_mutex_with_reply():
     assert "reply_to_message" in payload[-1]["content"]
 
 
-def test_handle_reply_clears_pending_messages():
+def test_handle_reply_mutex_with_pending_messages():
     turn = ToolTurn()
     turn.pending_messages = ["a", "b"]
+    turn.terminal_tool_call_id = "tc-first"
+    payload = []
     handle_reply(
-        turn, FakeUpdate(mid=1), {"id": 2, "text": "хай"}, {2: 42}, []
+        turn,
+        FakeUpdate(mid=1),
+        {"id": 2, "text": "хай"},
+        {2: 42},
+        [],
+        payload_messages=payload,
+        tool_call={"id": "tc-reply"},
     )
-    assert turn.pending_messages is None
-    assert turn.pending_reply == (42, "хай", 2, None, None)
+    assert turn.pending_messages == ["a", "b"]
+    assert turn.pending_reply is None
+    assert turn.terminal_tool_call_id == "tc-first"
+    assert payload == [{
+        "role": "tool",
+        "tool_call_id": "tc-reply",
+        "content": (
+            "Уже выбран send_messages — reply_to_message в том же ходе нельзя. "
+            "Оставь один терминальный ответ."
+        ),
+    }]
+
+
+def test_handle_reply_mutex_with_sticker():
+    turn = ToolTurn()
+    turn.sticker_sent = True
+    payload = []
+    handle_reply(
+        turn,
+        FakeUpdate(mid=1),
+        {"id": 2, "text": "хай"},
+        {2: 42},
+        [],
+        payload_messages=payload,
+        tool_call={"id": "tc-reply"},
+    )
+    assert turn.pending_reply is None
+    assert payload[-1]["tool_call_id"] == "tc-reply"
+    assert "Стикер уже отправлен" in payload[-1]["content"]
+
+
+def test_handle_reply_rejects_duplicate_reply_in_same_batch():
+    turn = ToolTurn()
+    payload = []
+    tc1 = {"id": "tc-r1", "function": {"name": "reply_to_message", "arguments": '{"id": 2, "text": "первый"}'}}
+    tc2 = {"id": "tc-r2", "function": {"name": "reply_to_message", "arguments": '{"id": 2, "text": "второй"}'}}
+    asyncio.run(dispatch_tool_call(turn, payload, FakeUpdate(mid=1), FakeContext(), tc1, {2: 42}, []))
+    asyncio.run(dispatch_tool_call(turn, payload, FakeUpdate(mid=1), FakeContext(), tc2, {2: 42}, []))
+    assert turn.pending_reply == (42, "первый", 2, None, None)
+    assert turn.terminal_tool_call_id == "tc-r1"
+    assert len(payload) == 1
+    assert payload[0]["tool_call_id"] == "tc-r2"
+    assert "повторный reply_to_message" in payload[0]["content"]
+
+
+def test_handle_send_messages_rejects_duplicate_send_messages_in_same_batch():
+    turn = ToolTurn()
+    payload = []
+    handle_send_messages(turn, payload, {"id": "tc-m1"}, {"messages": ["раз", "два"]})
+    handle_send_messages(turn, payload, {"id": "tc-m2"}, {"messages": ["три", "четыре"]})
+    assert turn.pending_messages == ["раз", "два"]
+    assert turn.terminal_tool_call_id == "tc-m1"
+    assert len(payload) == 1
+    assert payload[0]["tool_call_id"] == "tc-m2"
+    assert "повторный send_messages" in payload[0]["content"]
 
 
 def test_dispatch_routes_send_messages():
@@ -517,6 +578,33 @@ def test_handle_read_url_respects_per_turn_limit(monkeypatch):
     assert calls["n"] == 2
     assert turn.read_url_calls == 2
     assert "Не открывай новые ссылки" in payload[-1]["content"]
+
+
+def test_handle_read_url_times_out_cleanly_into_tool_error(monkeypatch):
+    import threading
+
+    release = threading.Event()
+
+    def slow_read_url(url):
+        release.wait(timeout=2.0)
+        return "too late"
+
+    monkeypatch.setattr(tool_handlers, "READ_URL_DISPATCH_TIMEOUT", 0.05)
+    monkeypatch.setattr(tool_handlers, "read_url", slow_read_url)
+    turn = ToolTurn()
+    payload = []
+
+    try:
+        asyncio.run(tool_handlers.handle_read_url(
+            turn, payload, FakeUpdate(), TC, {"url": "https://slow.example/page"}
+        ))
+    finally:
+        release.set()
+
+    assert len(payload) == 1
+    assert payload[0]["role"] == "tool"
+    assert payload[0]["tool_call_id"] == TC["id"]
+    assert "превышено время ожидания" in payload[0]["content"]
 
 
 def test_combined_web_budget_refuses_network_and_hides_both_tools(monkeypatch):

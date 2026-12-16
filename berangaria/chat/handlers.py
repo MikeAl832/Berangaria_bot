@@ -367,10 +367,6 @@ async def _discard_pending_buffers(
     return discarded
 
 
-def _album_cache_key(file_unique_ids: list[str]) -> str:
-    return media_handlers.album_cache_key(file_unique_ids)
-
-
 @access_required
 @admin_required
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -393,6 +389,8 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         deleted = state.delete_history(key)  # Чистим и в БД
         if deleted:
             histories.pop(key, None)
+            state.chat_tokens.pop(key, None)
+            state.api_call_count.pop(key, None)
 
     if not deleted:
         await update.message.reply_text(
@@ -555,6 +553,7 @@ async def summarize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             async with get_history_lock(key):
                 histories[key] = new_history
+                state.chat_tokens.pop(key, None)
                 saved = state.save_history(key)
             if not saved:
                 await status_msg.edit_text(
@@ -712,7 +711,7 @@ async def handle_edited_message(update: Update, context: ContextTypes.DEFAULT_TY
     from berangaria.chat.history_mutations import apply_user_message_edit
 
     edited = update.edited_message
-    if edited is None or edited.from_user is None:
+    if edited is None or edited.from_user is None or edited.chat is None:
         return
     if edited.from_user.id == context.bot.id:
         return
@@ -720,6 +719,8 @@ async def handle_edited_message(update: Update, context: ContextTypes.DEFAULT_TY
     chat_id = edited.chat.id
     user_id = edited.from_user.id
     is_group = edited.chat.type in ["group", "supergroup"]
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        return
     new_text = strip_tiktok_urls(edited.text or edited.caption or "")
     buffer_key = f"{chat_id}_{user_id}"
 
@@ -966,12 +967,15 @@ async def handle_message_reaction(update: Update, context: ContextTypes.DEFAULT_
     суммаризации и памяти.
     """
     mr = update.message_reaction
-    if mr is None or mr.user is None:
+    if mr is None or mr.user is None or mr.chat is None:
         return  # аноним/канал/не тот апдейт — пропускаем (реакции ботов Telegram и так не шлёт)
 
     chat_id = mr.chat.id
+    user_id = mr.user.id
     is_group = mr.chat.type in ['group', 'supergroup']
-    key = get_history_key(chat_id, not is_group, mr.user.id)
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        return
+    key = get_history_key(chat_id, not is_group, user_id)
 
     def _emojis(reaction_tuple):
         return [r.emoji for r in (reaction_tuple or []) if isinstance(r, ReactionTypeEmoji)]

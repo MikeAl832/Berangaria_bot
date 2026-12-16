@@ -45,7 +45,11 @@ _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 
 # TikTok: модели не отдаём — только вырезаем, без плейсхолдеров
 _TIKTOK_URL_RE = re.compile(
-    r"(?i)(?:https?://)?(?:(?:www|vm|vt)\.)?tiktok\.com/[^\s<>\]\)\"']+"
+    r"(?i)(?<![a-z0-9.-])(?:https?://)?(?:[a-z0-9-]+\.)*tiktok\.com/[^\s<>\]\)\"']+"
+)
+
+_TELEGRAM_COMMAND_RE = re.compile(
+    r"^/[A-Za-z0-9_]+(?:@(?P<target>[A-Za-z0-9_]+))?(?:\s|$)"
 )
 
 
@@ -357,28 +361,42 @@ def is_bot_mentioned(
     if update.message is None:
         return False, None
 
-    message_text = update.message.text or update.message.caption or ""
+    raw_text = update.message.text or ""
+    message_text = raw_text or update.message.caption or ""
     bot_real_name = context.bot.first_name
     bot_username = context.bot.username
 
+    reply_to = update.message.reply_to_message
     if (
-        update.message.reply_to_message
-        and update.message.reply_to_message.from_user.id == context.bot.id
+        reply_to is not None
+        and reply_to.from_user is not None
+        and reply_to.from_user.id == context.bot.id
     ):
         return True, "reply"
 
     if not message_text and not additional_text:
         return False, None
 
-    if message_text.startswith('/'):
-        return True, "команда"
+    if raw_text:
+        cmd_match = _TELEGRAM_COMMAND_RE.match(raw_text)
+        if cmd_match is not None:
+            cmd_target = cmd_match.group("target")
+            if (
+                cmd_target is None
+                or not bot_username
+                or cmd_target.lower() == bot_username.lower()
+            ):
+                return True, "команда"
 
-    searchable_texts = [message_text]
-    if additional_text:
-        searchable_texts.append(additional_text)
+    searchable_texts = [t for t in (message_text, additional_text) if t]
+    username_re = (
+        re.compile(rf"(?<!\w)@{re.escape(bot_username)}(?!\w)", re.IGNORECASE)
+        if bot_username
+        else None
+    )
 
     for searchable_text in searchable_texts:
-        if bot_username and f"@{bot_username}" in searchable_text:
+        if username_re is not None and username_re.search(searchable_text):
             return True, f"@{bot_username}"
 
         if bot_real_name and re.search(

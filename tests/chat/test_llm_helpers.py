@@ -14,8 +14,11 @@ from berangaria.chat import (
     history_rendering,
     llm_client,
     llm_diagnostics,
+    memory_context,
     reply_formatting,
+    summarization,
 )
+from berangaria.chat.history_rendering import renumber_sids
 from berangaria.chat.llm_client import (
     _approved_memory_recall_results,
     _build_memory_relevance_query,
@@ -29,13 +32,10 @@ from berangaria.chat.llm_client import (
     _extract_plain_text,
     _filter_approved_memory_results,
     _format_memory_block,
-    _is_meaningful_memory_query,
     _provider_trace_for_history,
     _render_history_for_api,
-    _renumber_sids,
-    markdown_to_html,
-    strip_markdown,
 )
+from berangaria.chat.reply_formatting import markdown_to_html, strip_markdown
 from berangaria.config import (
     CHAT_API_URL,
     GENERATION_PARAMS,
@@ -47,13 +47,18 @@ from berangaria.core import state
 
 
 def test_extracted_helpers_keep_llm_client_compatibility():
-    assert llm_client.markdown_to_html is reply_formatting.markdown_to_html
-    assert llm_client.strip_markdown is reply_formatting.strip_markdown
     assert llm_client._clean_reply is reply_formatting.clean_reply
     assert llm_client._render_history_for_api is history_rendering.render_history_for_api
     assert llm_client._build_sid_map is history_rendering.build_sid_map
-    assert llm_client._renumber_sids is history_rendering.renumber_sids
     assert llm_client._extract_plain_text is history_rendering.extract_plain_text
+    for removed in (
+        "_renumber_sids",
+        "SUMMARY_INTERVAL",
+        "markdown_to_html",
+        "strip_markdown",
+        "_is_meaningful_memory_query",
+    ):
+        assert not hasattr(llm_client, removed)
 
 
 def test_system_prompt_prefix_excludes_the_calendar_date():
@@ -404,7 +409,7 @@ def test_render_user_without_sid_unchanged():
     assert _render_history_for_api(hist) == [{"role": "user", "content": "hi"}]
 
 
-# ---------- _build_sid_map / _renumber_sids ----------
+# ---------- _build_sid_map / renumber_sids ----------
 
 def test_build_sid_map():
     hist = [
@@ -421,7 +426,7 @@ def test_renumber_sids_from_one():
         {"role": "assistant", "content": "b"},
         {"role": "user", "content": "c", "sid": 9},
     ]
-    _renumber_sids(entries)
+    renumber_sids(entries)
     assert entries[0]["sid"] == 1
     assert entries[2]["sid"] == 2
 
@@ -442,9 +447,14 @@ def test_extract_plain_text_non_str_returns_empty():
 
 
 def test_meaningful_memory_query_rejects_trivial_short_text():
-    assert not _is_meaningful_memory_query("Ладно")
-    assert not _is_meaningful_memory_query("(сообщение без текста)")
-    assert not _is_meaningful_memory_query("https://vt.tiktok.com/ZSCKeAjpT/")
+    min_chars = bot_config.MEMORY_QUERY_MIN_CHARS
+    assert not memory_context.is_meaningful_query("Ладно", min_chars=min_chars)
+    assert not memory_context.is_meaningful_query(
+        "(сообщение без текста)", min_chars=min_chars
+    )
+    assert not memory_context.is_meaningful_query(
+        "https://vt.tiktok.com/ZSCKeAjpT/", min_chars=min_chars
+    )
 
 
 def test_build_memory_search_query_uses_recent_meaningful_message():
@@ -734,7 +744,7 @@ def test_successful_summary_returns_new_list_and_pins_meta(monkeypatch):
     assert result[0]["content"].startswith("[Previous conversation summary:")
     assert result[0]["provider_sent"] is False
     assert "RTX 5070 Ti" in result[0]["content"]
-    assert len(result) == llm_client.SUMMARY_INTERVAL + 1
+    assert len(result) == summarization.SUMMARY_INTERVAL + 1
     assert captured["url"] == llm_client.CHAT_API_URL
     assert captured["headers"]["Authorization"].startswith("Bearer ")
     assert captured["payload"]["model"] == llm_client.MODEL
@@ -923,3 +933,32 @@ def test_chat_session_id_is_stable_opaque_and_scope_specific():
     assert first != llm_client._chat_session_id("private_100")
     assert "group_-100" not in first
     assert len(first) <= 256
+
+
+def test_log_response_handles_none_reply_safely(caplog):
+    caplog.set_level(logging.DEBUG, logger="berangaria.chat.llm_diagnostics")
+
+    llm_diagnostics.log_response(None, "stop", enabled=True)
+
+    assert "0 символов" in caplog.text
+
+
+def test_record_usage_normalizes_null_token_counts_to_zero():
+    chat_tokens = {"private_1": 500}
+    usage = {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "prompt_tokens_details": {"cache_write_tokens": None, "cached_tokens": None},
+    }
+
+    cost = llm_diagnostics.record_usage(
+        usage,
+        key="private_1",
+        chat_tokens=chat_tokens,
+        estimate_request_cost=llm_client._estimate_request_cost,
+    )
+
+    assert cost == 0.0
+    assert chat_tokens["private_1"] == 0
+    assert isinstance(chat_tokens["private_1"], int)

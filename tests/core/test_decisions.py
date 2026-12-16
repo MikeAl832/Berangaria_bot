@@ -367,3 +367,47 @@ def test_decision_debug_audit_logs_emit_structured_telemetry(
     assert "[SKIP 0.15]" in joined
     assert "Ambient[modulate]:" in joined
     assert "msg=" in joined
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["invalid", "NaN", float("nan"), True, False, float("inf"), float("-inf"), "inf", []],
+)
+def test_parse_answer_rejects_malformed_noul_probabilities(bad_value):
+    """M29: malformed noul probability must raise DecisionTransientError, not coerce to 0.0."""
+    with pytest.raises(DecisionTransientError):
+        decisions._parse_answer("q_bin", {"type": "noul", "noul": bad_value})
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["invalid", "NaN", True, float("inf"), float("-inf")],
+)
+def test_parse_answer_rejects_malformed_choice_and_score_values(bad_value):
+    """M29: malformed choice/score probabilities, scores, and confidences raise transient error."""
+    with pytest.raises(DecisionTransientError):
+        decisions._parse_answer(
+            "q_choice",
+            {"type": "choice", "choice": "opt_a", "probabilities": {"opt_a": bad_value}},
+        )
+    with pytest.raises(DecisionTransientError):
+        decisions._parse_answer(
+            "q_choice",
+            {"type": "choice", "choice": "opt_a", "confidence": bad_value},
+        )
+    with pytest.raises(DecisionTransientError):
+        decisions._parse_answer("q_score", {"type": "score", "score": bad_value})
+    with pytest.raises(DecisionTransientError):
+        decisions._parse_answer(
+            "q_score",
+            {"type": "score", "score": 1.0, "probabilities": {"1": bad_value}},
+        )
+
+
+def test_parse_answer_still_clamps_valid_finite_out_of_range_probabilities():
+    low = decisions._parse_answer("q_low", {"type": "noul", "noul": -0.001})
+    high = decisions._parse_answer("q_high", {"type": "noul", "noul": 1.001})
+    assert isinstance(low, NoulAnswer)
+    assert isinstance(high, NoulAnswer)
+    assert low.probability == 0.0
+    assert high.probability == 1.0

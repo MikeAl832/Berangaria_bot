@@ -14,6 +14,9 @@ htmlcov/
 # Runtime data is mounted by docker-compose and must not be copied into images.
 bot_data/
 qdrant_storage/
+qdrant_local/
+loop_heartbeat
+sticker_index.version
 *.db
 *.sqlite
 *.sqlite3

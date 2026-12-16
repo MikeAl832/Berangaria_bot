@@ -160,6 +160,24 @@ class ApprovedFactStore(Protocol):
     async def restore(self, previous: state.MemoryFactRecord) -> None: ...
 
 
+# Единые лимиты длины сообщения и контекста для всех стадий памяти
+# (intake gate, extractor, verifier), чтобы экстрактор не мог извлечь факт из
+# хвоста текста, который не видят intake/verifier. 4000 символов покрывает
+# стандартное сообщение Telegram (до 4096) и остаётся в рамках квоты Decisions API.
+MEMORY_SOURCE_MAX_CHARS = 4000
+MEMORY_CONTEXT_MAX_CHARS = 600
+
+
+def _prepare_source_text(text: str | None) -> str:
+    """Удаляет TikTok-ссылки и применяет общий лимит длины ко всем стадиям памяти."""
+    return strip_tiktok_urls_preserving_whitespace(text)[:MEMORY_SOURCE_MAX_CHARS].strip()
+
+
+def _prepare_context_text(text: str | None) -> str:
+    """Удаляет TikTok-ссылки и применяет общий лимит контекста ко всем стадиям памяти."""
+    return strip_tiktok_urls_preserving_whitespace(text)[:MEMORY_CONTEXT_MAX_CHARS].strip()
+
+
 def _normalise_text(value: str) -> str:
     return " ".join(str(value or "").split()).strip()
 
@@ -285,15 +303,17 @@ class GeminiDecisionIntakeGate:
     """Быстрый pre-filter на gemini-decision-1, отсеивающий шум до DeepSeek."""
 
     async def should_extract(self, source: state.MemorySourceRecord) -> tuple[bool, str]:
-        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        model_text = _prepare_source_text(source.text)
         if not model_text:
             return False, "после удаления TikTok-ссылок не осталось текста"
 
         parts = [f"Автор сообщения: {source.author_name}"]
-        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+        clean_ctx = _prepare_context_text(source.context_text)
         if clean_ctx:
-            parts.append(f"Контекст перед сообщением (только для понимания смысла):\n{clean_ctx[:450]}")
-        parts.append(f"Сообщение автора:\n{model_text[:700]}")
+            parts.append(
+                f"Контекст перед сообщением (только для понимания смысла):\n{clean_ctx}"
+            )
+        parts.append(f"Сообщение автора:\n{model_text}")
         input_text = "\n\n".join(parts)
 
         questions = {
@@ -386,7 +406,7 @@ class DeepSeekMemoryExtractor:
 """
 
     async def extract(self, source: state.MemorySourceRecord) -> list[MemoryCandidate]:
-        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        model_text = _prepare_source_text(source.text)
         if not model_text:
             return []
         existing_fact_keys = sorted(
@@ -398,9 +418,9 @@ class DeepSeekMemoryExtractor:
             "source_message_id": source.message_id,
             "text": model_text,
         }
-        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+        clean_ctx = _prepare_context_text(source.context_text)
         if clean_ctx:
-            payload_obj["recent_context"] = clean_ctx[:600]
+            payload_obj["recent_context"] = clean_ctx
         if existing_fact_keys:
             payload_obj["existing_fact_keys"] = existing_fact_keys
         payload = json.dumps(payload_obj, ensure_ascii=False)
@@ -430,19 +450,19 @@ class GeminiDecisionMemoryVerifier:
     async def verify(
         self, source: state.MemorySourceRecord, candidate: MemoryCandidate
     ) -> VerifiedMemoryFact | MemoryDiscard:
-        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        model_text = _prepare_source_text(source.text)
         if not model_text:
             return MemoryDiscard("после удаления TikTok-ссылок не осталось текста")
 
         existing_facts = _list_subject_facts_safe(source.scope, source.author_id)[-60:]
-        clean_ctx = strip_tiktok_urls_preserving_whitespace(source.context_text)
+        clean_ctx = _prepare_context_text(source.context_text)
 
         parts = [
             f"Автор сообщения: {source.author_name}",
-            f"Сообщение автора:\n{model_text[:700]}",
+            f"Сообщение автора:\n{model_text}",
         ]
         if clean_ctx:
-            parts.append(f"Контекст перед сообщением:\n{clean_ctx[:450]}")
+            parts.append(f"Контекст перед сообщением:\n{clean_ctx}")
         parts.append(
             "Кандидат факта для проверки:\n"
             f"- fact: {candidate.fact}\n"
@@ -616,7 +636,7 @@ KEEP разрешён только когда одновременно верн�
     async def verify(
         self, source: state.MemorySourceRecord, candidate: MemoryCandidate
     ) -> VerifiedMemoryFact | MemoryDiscard:
-        model_text = strip_tiktok_urls_preserving_whitespace(source.text)
+        model_text = _prepare_source_text(source.text)
         if not model_text:
             return MemoryDiscard("после удаления TikTok-ссылок не осталось текста")
         existing_facts = [
@@ -1241,7 +1261,7 @@ def enqueue_memory_source(
     if not clean_text:
         return None
 
-    clean_context = str(context_text or "").strip()[:600]
+    clean_context = str(context_text or "").strip()[:MEMORY_CONTEXT_MAX_CHARS]
     source_id = state.insert_memory_source(
         scope=scope,
         author_id=str(author_id),

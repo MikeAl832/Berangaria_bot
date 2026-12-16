@@ -2565,3 +2565,176 @@ def test_memory_worker_stops_immediately_when_all_claimed_sources_retry(
     pending = state.list_memory_sources("pending")
     assert len(pending) == 3
     assert sum(row.attempts for row in pending) == 2
+
+
+def test_memory_stages_see_personal_fact_past_700_chars_consistently(
+    monkeypatch, tmp_path
+):
+    """M23: >700-char messages must not lose facts at intake or Gemini verifier."""
+    from berangaria.core.decisions import DecisionResponse, DecisionUsage, NoulAnswer
+    from berangaria.memory.pipeline import (
+        GeminiDecisionIntakeGate,
+        GeminiDecisionMemoryVerifier,
+    )
+
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "memory.db"))
+    state.init_db()
+
+    padding = "Обсуждали погоду и планы на выходные. " * 22  # >800 chars
+    assert len(padding) > 750
+    late_fact_quote = "Я уже пять лет играю на бас-гитаре в инди-группе"
+    full_text = f"{padding}{late_fact_quote}."
+    long_context = ("Аня: расскажи подробнее про хобби. " * 14) + "КОНТЕКСТ_ХВОСТ"
+    assert len(long_context) > 450
+    assert len(long_context) <= memory_pipeline.MEMORY_CONTEXT_MAX_CHARS
+
+    source = state.MemorySourceRecord(
+        id=42,
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=2200,
+        created_at=1_725_002_000.0,
+        text=full_text,
+        status="processing",
+        attempts=1,
+        last_error=None,
+        context_text=long_context,
+    )
+
+    captured_inputs: dict[str, str] = {}
+
+    async def fake_eval(*, input_text, questions, label, **kwargs):
+        captured_inputs[label] = input_text
+        if label == "memory_intake":
+            return DecisionResponse(
+                answers={"has_personal_fact": NoulAnswer(0.92, 0.92)},
+                usage=DecisionUsage(250),
+            )
+        return DecisionResponse(
+            answers={
+                "is_self_assertion": NoulAnswer(0.95, 0.95),
+                "is_durable": NoulAnswer(0.91, 0.91),
+                "is_sincere_and_clear": NoulAnswer(0.93, 0.93),
+                "is_supported": NoulAnswer(0.96, 0.96),
+                "is_safe_privacy": NoulAnswer(0.99, 0.99),
+            },
+            usage=DecisionUsage(300),
+        )
+
+    captured_extractor: dict[str, object] = {}
+
+    async def fake_deepseek_json(*, system, user, max_tokens):
+        captured_extractor.update(json.loads(user))
+        return {
+            "candidates": [
+                {
+                    "fact": "Миша уже пять лет играет на бас-гитаре в инди-группе",
+                    "source_quote": late_fact_quote,
+                    "fact_key": "hobby.music",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", fake_eval)
+    monkeypatch.setattr(memory_pipeline, "_deepseek_json", fake_deepseek_json)
+
+    should_extract, _ = asyncio.run(GeminiDecisionIntakeGate().should_extract(source))
+    assert should_extract is True
+    assert late_fact_quote in captured_inputs["memory_intake"]
+    assert "КОНТЕКСТ_ХВОСТ" in captured_inputs["memory_intake"]
+
+    candidates = asyncio.run(DeepSeekMemoryExtractor().extract(source))
+    assert len(candidates) == 1
+    assert captured_extractor["text"] == full_text
+    assert captured_extractor["recent_context"] == long_context
+
+    verified = asyncio.run(
+        GeminiDecisionMemoryVerifier().verify(source, candidates[0])
+    )
+    assert isinstance(verified, VerifiedMemoryFact)
+    assert late_fact_quote in captured_inputs["memory_verify"]
+    assert "КОНТЕКСТ_ХВОСТ" in captured_inputs["memory_verify"]
+
+
+def test_memory_stages_share_identical_upper_source_bound(monkeypatch, tmp_path):
+    """M23: extractor must never see text beyond the cap visible to intake/verifiers."""
+    from berangaria.core.decisions import DecisionResponse, DecisionUsage, NoulAnswer
+    from berangaria.memory.pipeline import (
+        MEMORY_SOURCE_MAX_CHARS,
+        GeminiDecisionIntakeGate,
+        GeminiDecisionMemoryVerifier,
+    )
+
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "memory.db"))
+    state.init_db()
+
+    head = "А" * MEMORY_SOURCE_MAX_CHARS
+    hidden_tail = " СКРЫТЫЙ_ФАКТ_ЗА_ЛИМИТОМ"
+    source = state.MemorySourceRecord(
+        id=43,
+        scope="private_42",
+        author_id="42",
+        author_name="Миша",
+        message_id=2201,
+        created_at=1_725_002_001.0,
+        text=head + hidden_tail,
+        status="processing",
+        attempts=1,
+        last_error=None,
+    )
+    candidate = MemoryCandidate("Миша любит А", "ААА", "profile.letter")
+
+    seen_decisions: dict[str, str] = {}
+
+    async def fake_eval(*, input_text, questions, label, **kwargs):
+        seen_decisions[label] = input_text
+        if label == "memory_intake":
+            return DecisionResponse(
+                answers={"has_personal_fact": NoulAnswer(0.80, 0.80)},
+                usage=DecisionUsage(500),
+            )
+        return DecisionResponse(
+            answers={
+                "is_self_assertion": NoulAnswer(0.95, 0.95),
+                "is_durable": NoulAnswer(0.90, 0.90),
+                "is_sincere_and_clear": NoulAnswer(0.90, 0.90),
+                "is_supported": NoulAnswer(0.90, 0.90),
+                "is_safe_privacy": NoulAnswer(0.99, 0.99),
+            },
+            usage=DecisionUsage(500),
+        )
+
+    seen_deepseek: list[dict] = []
+
+    async def fake_deepseek_json(*, system, user, max_tokens):
+        payload = json.loads(user)
+        seen_deepseek.append(payload)
+        if "candidate" in payload:
+            return {
+                "decision": "KEEP",
+                "fact": candidate.fact,
+                "source_quote": candidate.source_quote,
+                "fact_key": candidate.fact_key,
+                "reason": "ok",
+            }
+        return {"candidates": []}
+
+    monkeypatch.setattr(memory_pipeline, "evaluate_decisions", fake_eval)
+    monkeypatch.setattr(memory_pipeline, "_deepseek_json", fake_deepseek_json)
+
+    asyncio.run(GeminiDecisionIntakeGate().should_extract(source))
+    asyncio.run(DeepSeekMemoryExtractor().extract(source))
+    asyncio.run(GeminiDecisionMemoryVerifier().verify(source, candidate))
+    asyncio.run(DeepSeekMemoryVerifier().verify(source, candidate))
+
+    extractor_text = seen_deepseek[0]["text"]
+    ds_verifier_text = seen_deepseek[1]["source"]["text"]
+    assert extractor_text == head
+    assert ds_verifier_text == head
+    assert hidden_tail.strip() not in extractor_text
+    assert hidden_tail.strip() not in ds_verifier_text
+    assert hidden_tail.strip() not in seen_decisions["memory_intake"]
+    assert hidden_tail.strip() not in seen_decisions["memory_verify"]
+    assert head in seen_decisions["memory_intake"]
+    assert head in seen_decisions["memory_verify"]

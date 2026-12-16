@@ -43,6 +43,96 @@ def test_gemini_extract_text_empty_candidates_not_blocked():
     assert blocked is False
 
 
+def test_gemini_extract_text_excludes_thought_parts_and_guards_non_string_text():
+    text, blocked = vision._gemini_extract_text({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [
+                    {"thought": True, "text": "секретные рассуждения"},
+                    {"text": None},
+                    {"text": 123},
+                    {"inlineData": {"mimeType": "image/png", "data": "abc"}},
+                    {"text": "Кот на столе"},
+                    {"thought": False, "text": " и кружка"},
+                ]
+            },
+        }],
+    })
+    assert text == "Кот на столе и кружка"
+    assert blocked is False
+
+    # None-only text must not raise TypeError.
+    text_none, blocked_none = vision._gemini_extract_text({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [{"text": None}]},
+        }],
+    })
+    assert text_none == ""
+    assert blocked_none is False
+
+    # Thought-only content must not mask a safety/policy refusal.
+    text_thought_block, blocked_thought = vision._gemini_extract_text({
+        "candidates": [{
+            "finishReason": "PROHIBITED_CONTENT",
+            "content": {"parts": [{"thought": True, "text": "не могу описать"}]},
+        }],
+    })
+    assert text_thought_block == ""
+    assert blocked_thought is True
+
+
+def test_gemini_extract_text_all_policy_finish_reasons_are_blocked():
+    for reason in (
+        "SAFETY",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "IMAGE_SAFETY",
+        "RECITATION",
+        "prohibited_content",
+    ):
+        text, blocked = vision._gemini_extract_text({
+            "candidates": [{"finishReason": reason}],
+        })
+        assert text == "", reason
+        assert blocked is True, reason
+
+    # Non-policy finish reasons with empty parts are technical/empty failures, not policy blocks.
+    for reason in ("STOP", "MAX_TOKENS", "OTHER"):
+        text, blocked = vision._gemini_extract_text({
+            "candidates": [{"finishReason": reason, "content": {"parts": []}}],
+        })
+        assert text == "", reason
+        assert blocked is False, reason
+
+
+def test_gemini_extract_text_prompt_feedback_block_reason_edge_cases():
+    # Missing candidates key with promptFeedback.blockReason.
+    text, blocked = vision._gemini_extract_text({
+        "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+    })
+    assert text == ""
+    assert blocked is True
+
+    # Empty candidate with promptFeedback.blockReason still marks blocked.
+    text2, blocked2 = vision._gemini_extract_text({
+        "promptFeedback": {"blockReason": "SAFETY"},
+        "candidates": [{"content": {"parts": []}}],
+    })
+    assert text2 == ""
+    assert blocked2 is True
+
+    # Unspecified blockReason is not a real refusal.
+    text3, blocked3 = vision._gemini_extract_text({
+        "promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"},
+        "candidates": [],
+    })
+    assert text3 == ""
+    assert blocked3 is False
+
+
 def test_image_prompt_album_mentions_count():
     single = vision._image_prompt(1)
     album = vision._image_prompt(3)

@@ -108,6 +108,9 @@ def test_strip_tiktok_urls():
     assert strip_tiktok_urls("https://vt.tiktok.com/ZSCKeAjpT/") == ""
     assert strip_tiktok_urls("смотри https://www.tiktok.com/@x/video/1 смешно") == "смотри смешно"
     assert strip_tiktok_urls("vm.tiktok.com/abc") == ""
+    assert strip_tiktok_urls("https://m.tiktok.com/v/12345.html") == ""
+    assert strip_tiktok_urls("глянь https://t.tiktok.com/i18n/share/video/12345 ок") == "глянь ок"
+    assert strip_tiktok_urls("https://faketiktok.com/v/12345") == "https://faketiktok.com/v/12345"
     assert strip_tiktok_urls("https://example.com/x") == "https://example.com/x"
 
 
@@ -509,3 +512,94 @@ def test_is_bot_mentioned_matches_bot_first_name():
     assert mentioned is True
     assert reason == "ТестоБот"
     assert not hasattr(utils, "get_bot_real_name")
+
+
+def _make_mention_update(
+    *,
+    text: str | None = None,
+    caption: str | None = None,
+    reply_to_message=None,
+):
+    return SimpleNamespace(
+        message=SimpleNamespace(
+            text=text,
+            caption=caption,
+            reply_to_message=reply_to_message,
+        )
+    )
+
+
+def _make_mention_context(
+    *, bot_id: int = 777, first_name: str = "ТестоБот", username: str = "BerangariaBot"
+):
+    return SimpleNamespace(
+        bot=SimpleNamespace(id=bot_id, first_name=first_name, username=username)
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("@berangariabot привет", True),
+        ("Привет, @BERANGARIABOT!", True),
+        ("(@berangariabot)", True),
+        ("@BerangariaBot_helper привет", False),
+        ("@berangariabot2 привет", False),
+        ("user@BerangariaBot", False),
+        ("foo.bar@berangariabot", False),
+    ],
+)
+def test_is_bot_mentioned_username_case_insensitive_with_boundaries(text, expected):
+    """M30: @username matches case-insensitively without substring or email collisions."""
+    mentioned, reason = is_bot_mentioned(
+        _make_mention_update(text=text),
+        _make_mention_context(),
+    )
+    assert mentioned is expected
+    assert reason == ("@BerangariaBot" if expected else None)
+
+
+@pytest.mark.parametrize(
+    ("text", "caption", "additional_text", "expected_mentioned", "expected_reason"),
+    [
+        ("/start", None, None, True, "команда"),
+        ("/ping@berangariabot arg", None, None, True, "команда"),
+        ("/ping@OtherBot arg", None, None, False, None),
+        ("/etc/nginx", None, None, False, None),
+        (None, "/etc/nginx", None, False, None),
+        (None, "/s", None, False, None),
+        (None, "/start", None, False, None),
+        (None, None, "/start", False, None),
+        (None, "@berangariabot оцени фото", None, True, "@BerangariaBot"),
+    ],
+)
+def test_is_bot_mentioned_command_only_on_valid_message_text(
+    text, caption, additional_text, expected_mentioned, expected_reason
+):
+    """M30: only valid Telegram commands in message.text trigger command detection."""
+    mentioned, reason = is_bot_mentioned(
+        _make_mention_update(text=text, caption=caption),
+        _make_mention_context(),
+        additional_text=additional_text,
+    )
+    assert mentioned is expected_mentioned
+    assert reason == expected_reason
+
+
+def test_is_bot_mentioned_handles_reply_without_from_user():
+    """M30: replies to channel/anonymous posts with from_user=None must not crash."""
+    reply_no_user = SimpleNamespace(from_user=None)
+    mentioned, reason = is_bot_mentioned(
+        _make_mention_update(text="просто ответ", reply_to_message=reply_no_user),
+        _make_mention_context(),
+    )
+    assert mentioned is False
+    assert reason is None
+
+    reply_from_bot = SimpleNamespace(from_user=SimpleNamespace(id=777))
+    mentioned, reason = is_bot_mentioned(
+        _make_mention_update(text="привет", reply_to_message=reply_from_bot),
+        _make_mention_context(bot_id=777),
+    )
+    assert mentioned is True
+    assert reason == "reply"

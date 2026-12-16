@@ -71,10 +71,11 @@ def log_request(messages: list[dict], *, enabled: bool) -> None:
     logger.debug("[cyan]%s[/]", "=" * 80)
 
 
-def log_response(reply: str, finish_reason: str, *, enabled: bool) -> None:
+def log_response(reply: str | None, finish_reason: str, *, enabled: bool) -> None:
     """Write the full final model response when audit logging is enabled."""
     if not enabled:
         return
+    reply_text = "" if reply is None else str(reply)
     logger.debug("[blue]%s[/]", "=" * 80)
     logger.debug("[bright_green]📥 ОТВЕТ ОТ МОДЕЛИ:[/]")
     logger.debug("[blue]%s[/]", "=" * 80)
@@ -84,9 +85,9 @@ def log_response(reply: str, finish_reason: str, *, enabled: bool) -> None:
         "tool_calls": "cyan",
     }.get(finish_reason, "white")
     logger.debug("Finish reason: [%s]%s[/]", finish_color, finish_reason)
-    logger.debug("Content length: [dim]%s символов[/]", len(reply))
+    logger.debug("Content length: [dim]%s символов[/]", len(reply_text))
     logger.debug("[green]Content:[/]")
-    logger.debug("[bright_green]%s[/]", reply)
+    logger.debug("[bright_green]%s[/]", reply_text)
     logger.debug("[blue]%s[/]", "=" * 80)
 
 
@@ -102,6 +103,8 @@ def log_router_metadata(data: dict, headers) -> None:
 
 
 def _nonneg_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
@@ -153,13 +156,13 @@ def record_usage(
     """Update live token totals, log cost, and return that request cost."""
     if not usage:
         return 0.0
-    prompt_tokens = usage.get("prompt_tokens", 0)
-    completion_tokens = usage.get("completion_tokens", 0)
-    total_tokens = usage.get("total_tokens", 0)
+    prompt_tokens = _nonneg_int(usage.get("prompt_tokens"))
+    completion_tokens = _nonneg_int(usage.get("completion_tokens"))
+    total_tokens = _nonneg_int(usage.get("total_tokens"))
     details = usage.get("prompt_tokens_details") or {}
     cached_tokens = cached_prompt_tokens(usage)
     cache_write_tokens = (
-        details.get("cache_write_tokens", 0)
+        _nonneg_int(details.get("cache_write_tokens"))
         if isinstance(details, dict)
         else 0
     )

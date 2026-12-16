@@ -33,9 +33,6 @@ from berangaria.chat.history_rendering import (
 from berangaria.chat.history_rendering import (
     render_history_for_api as _render_history_for_api,
 )
-from berangaria.chat.history_rendering import (
-    renumber_sids,
-)
 from berangaria.chat.outgoing_message import DeliveredMessage, OutgoingMessage
 from berangaria.chat.reply_formatting import (
     clean_reply as _clean_reply,
@@ -44,13 +41,7 @@ from berangaria.chat.reply_formatting import (
     is_parse_error as _is_parse_error,
 )
 from berangaria.chat.reply_formatting import (
-    markdown_to_html as _markdown_to_html,
-)
-from berangaria.chat.reply_formatting import (
     split_conversational_bubbles as _split_conversational_bubbles,
-)
-from berangaria.chat.reply_formatting import (
-    strip_markdown as _strip_markdown,
 )
 from berangaria.chat.streaming import (
     _safe_error_value,
@@ -96,9 +87,6 @@ from berangaria.config import (
     apply_chat_gateway,
     chat_api_headers,
 )
-from berangaria.config import (
-    SUMMARY_INTERVAL as _SUMMARY_INTERVAL,
-)
 from berangaria.core import alerts, state
 from berangaria.core.decisions import DecisionError
 from berangaria.core.state import (
@@ -117,11 +105,6 @@ from berangaria.tools.dispatch import (
     dispatch_tool_call,
 )
 from berangaria.tools.schemas import TOOLS
-
-_renumber_sids = renumber_sids
-SUMMARY_INTERVAL = _SUMMARY_INTERVAL
-markdown_to_html = _markdown_to_html
-strip_markdown = _strip_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +322,7 @@ def _provider_trace_for_history(
     *,
     final_message: dict | None = None,
     terminal_tool_result: str | None = None,
+    terminal_tool_call_id: str | None = None,
 ) -> list[dict]:
     """Copy the exact assistant/tool suffix needed for the next cache prefix.
 
@@ -383,7 +367,15 @@ def _provider_trace_for_history(
                     if not isinstance(tool_call, dict):
                         continue
                     call_id = tool_call.get("id")
-                    if isinstance(call_id, str) and call_id and call_id not in answered_ids:
+                    if (
+                        isinstance(call_id, str)
+                        and call_id
+                        and call_id not in answered_ids
+                        and (
+                            terminal_tool_call_id is None
+                            or call_id == terminal_tool_call_id
+                        )
+                    ):
                         expanded.append({
                             "role": "tool",
                             "tool_call_id": call_id,
@@ -439,12 +431,6 @@ def _multi_message_delay_seconds(
     delay = max(MULTI_MESSAGE_DELAY_MIN, min(MULTI_MESSAGE_DELAY_MAX, base))
     delay *= random.uniform(0.82, 1.18)
     return max(0.0, min(delay, remaining))
-
-
-def _is_meaningful_memory_query(text: str) -> bool:
-    return memory_context.is_meaningful_query(
-        text, min_chars=MEMORY_QUERY_MIN_CHARS
-    )
 
 
 def _build_memory_search_query(history: list, user_name: str) -> str:
@@ -619,7 +605,7 @@ async def _run_llm_turn(
 
     # Автосуммаризация при достижении 85% от лимита токенов
     context_threshold = int(MAX_CONTEXT_TOKENS * 0.85)
-    if chat_tokens.get(key, 0) > context_threshold:
+    if (chat_tokens.get(key) or 0) > context_threshold:
         logger.info(f"📝 [yellow]Автосуммаризация[/] для key={key}")
         history = await summarize_history(history, key=key)
         async with get_history_lock(key):
@@ -785,6 +771,18 @@ async def _run_llm_turn(
     turn = ToolTurn(chat_actions=chat_actions)
 
     async def _request_completion(client, payload, headers):
+        stream_fn = stream_chat_completion
+
+        async def _stream_with_turn(*args, on_content=None, **kwargs):
+            preview = getattr(on_content, "__self__", None)
+            if (
+                preview is not None
+                and hasattr(preview, "turn")
+                and preview.turn is None
+            ):
+                preview.turn = turn
+            return await stream_fn(*args, on_content=on_content, **kwargs)
+
         runtime = completion_transport.CompletionRuntime(
             update=update,
             context=context,
@@ -792,7 +790,7 @@ async def _run_llm_turn(
             streaming_enabled=STREAMING_ENABLED,
             update_interval_seconds=STREAM_UPDATE_INTERVAL_SECONDS,
             preview_min_chars=STREAM_PREVIEW_MIN_CHARS,
-            stream_chat_completion=stream_chat_completion,
+            stream_chat_completion=_stream_with_turn,
         )
         return await completion_transport.request_completion(
             client, payload, headers, turn, runtime
@@ -822,7 +820,7 @@ async def _run_llm_turn(
         quote: str | None = None,
         quote_position: int | None = None,
     ):
-        return await reply_delivery.deliver(
+        sent_mid = await reply_delivery.deliver(
             text,
             target_mid,
             status_msg,
@@ -830,11 +828,28 @@ async def _run_llm_turn(
             quote=quote,
             quote_position=quote_position,
         )
+        if status_msg is not None and turn.status_message is status_msg:
+            turn.status_message = None
+            turn.status_text = None
+        return sent_mid
 
     async def _deliver_multi(messages: list[str], target_mid, status_msg):
-        return await reply_delivery.deliver_multi(
-            messages, target_mid, status_msg, _delivery_runtime()
+        target_sid = (
+            next((sid for sid, mid in sid_to_mid.items() if mid == target_mid), None)
+            if target_mid is not None
+            else None
         )
+        receipts = await reply_delivery.deliver_multi(
+            messages,
+            target_mid,
+            status_msg,
+            _delivery_runtime(),
+            target_sid=target_sid,
+        )
+        if status_msg is not None and turn.status_message is status_msg:
+            turn.status_message = None
+            turn.status_text = None
+        return receipts
 
     async def _save_assistant(
         text: str,
@@ -1049,7 +1064,8 @@ async def _run_llm_turn(
                 # malformed HTTP 200 responses must exhaust it like other failures.
                 # Tool rounds retain their independent MAX_TOOL_ROUNDS ceiling.
                 api_failures = 0
-                usage = data.get('usage', {})
+                raw_usage = data.get("usage")
+                usage = raw_usage if isinstance(raw_usage, dict) else {}
                 llm_diagnostics.log_router_metadata(data, response.headers)
 
                 raw_provider = data.get("provider")
@@ -1088,8 +1104,21 @@ async def _run_llm_turn(
                     )
                     details = usage.get("prompt_tokens_details") or {}
                     model_name = str(data.get("model") or MODEL)
-                    prompt_tokens = max(0, int(usage.get("prompt_tokens", 0) or 0))
+                    prompt_tokens = llm_diagnostics._nonneg_int(
+                        usage.get("prompt_tokens")
+                    )
+                    completion_tokens = llm_diagnostics._nonneg_int(
+                        usage.get("completion_tokens")
+                    )
+                    total_tokens = llm_diagnostics._nonneg_int(
+                        usage.get("total_tokens")
+                    )
                     cached_tokens = llm_diagnostics.cached_prompt_tokens(usage)
+                    cache_write_tokens = (
+                        llm_diagnostics._nonneg_int(details.get("cache_write_tokens"))
+                        if isinstance(details, dict)
+                        else 0
+                    )
                     cache_ratio = (
                         (cached_tokens / prompt_tokens) * 100
                         if prompt_tokens
@@ -1109,15 +1138,11 @@ async def _run_llm_turn(
                         user_name=user_name,
                         provider=provider_name,
                         model=model_name,
-                        prompt_tokens=usage.get("prompt_tokens", 0),
+                        prompt_tokens=prompt_tokens,
                         cached_tokens=cached_tokens,
-                        cache_write_tokens=(
-                            details.get("cache_write_tokens", 0)
-                            if isinstance(details, dict)
-                            else 0
-                        ),
-                        completion_tokens=usage.get("completion_tokens", 0),
-                        total_tokens=usage.get("total_tokens", 0),
+                        cache_write_tokens=cache_write_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=total_tokens,
                         cost_usd=total_cost,
                     )
                 if (
@@ -1142,6 +1167,7 @@ async def _run_llm_turn(
                     payload_messages.append(message)
                     turn.pending_reply = None
                     turn.pending_messages = None  # list[OutgoingMessage] если send_messages
+                    turn.terminal_tool_call_id = None
 
                     for tool_call in message['tool_calls']:
                         try:
@@ -1190,6 +1216,7 @@ async def _run_llm_turn(
                                             "Текстовый ответ не был отправлен; "
                                             "ход завершён уже выполненным действием."
                                         ),
+                                        terminal_tool_call_id=turn.terminal_tool_call_id,
                                     ),
                                 )
                                 return TurnOutcome.DELIVERED
@@ -1223,6 +1250,7 @@ async def _run_llm_turn(
                                                 "Telegram не подтвердил текстовый ответ; "
                                                 "ход завершён уже выполненным действием."
                                             ),
+                                            terminal_tool_call_id=turn.terminal_tool_call_id,
                                         ),
                                     )
                                 raise ReplyDeliveryError(
@@ -1237,6 +1265,7 @@ async def _run_llm_turn(
                                     terminal_tool_result=(
                                         "Ответ доставлен в Telegram. Ход завершён."
                                     ),
+                                    terminal_tool_call_id=turn.terminal_tool_call_id,
                                 ),
                             )
                             _record_reply(
@@ -1246,7 +1275,7 @@ async def _run_llm_turn(
                             )
                         else:
                             # reply_to_message без текста — отправлять нечего (пустых сообщений не шлём)
-                            if turn.reacted or turn.sticker_sent:
+                            if turn.reactions_made or turn.sticker_sent:
                                 await _save_assistant(
                                     "",
                                     provider_messages=_provider_trace_for_history(
@@ -1256,6 +1285,7 @@ async def _run_llm_turn(
                                             "Текстовый ответ пуст; ход завершён "
                                             "уже выполненным действием."
                                         ),
+                                        terminal_tool_call_id=turn.terminal_tool_call_id,
                                     ),
                                 )
                                 if turn.sticker_sent:
@@ -1269,7 +1299,7 @@ async def _run_llm_turn(
                             else:
                                 logger.warning("⚠️ [yellow]reply_to_message без текста при прямом обращении[/]")
                             await _delete_turn_status()
-                        if reply_text or turn.reacted or turn.sticker_sent:
+                        if reply_text or turn.reactions_made or turn.sticker_sent:
                             return TurnOutcome.DELIVERED
                         return TurnOutcome.FAILED if mentioned else TurnOutcome.SILENT
 
@@ -1283,9 +1313,10 @@ async def _run_llm_turn(
                             f"💬 [magenta]Серия из {len(messages)} сообщений[/]"
                         )
                         await _stop_chat_actions()
-                        receipts = None
+                        is_addressed = isinstance(messages[0], OutgoingMessage)
+                        receipts: list[DeliveredMessage] = []
                         try:
-                            if isinstance(messages[0], OutgoingMessage):
+                            if is_addressed:
                                 outgoing = []
                                 for item in messages:
                                     cleaned = _clean_reply(item.text)
@@ -1296,20 +1327,24 @@ async def _run_llm_turn(
                                             )
                                         )
                                 if outgoing:
+                                    status_msg = turn.status_message
                                     receipts = await reply_delivery.deliver_addressed(
                                         outgoing,
-                                        turn.status_message,
+                                        status_msg,
                                         _delivery_runtime(),
                                     )
+                                    if status_msg is not None and turn.status_message is status_msg:
+                                        turn.status_message = None
+                                        turn.status_text = None
                                 else:
                                     await _delete_turn_status()
                                     receipts = []
-                                delivered = [item.text for item in receipts]
-                                sent_mid = receipts[0].message_id if receipts else None
                             else:
-                                sent_mid, delivered = await _deliver_multi(
+                                receipts = await _deliver_multi(
                                     messages, target_mid, turn.status_message
                                 )
+                            delivered = [item.text for item in receipts]
+                            sent_mid = receipts[0].message_id if receipts else None
                         except Exception as exc:
                             logger.exception(
                                 f"❌ Не удалось доставить серию сообщений: {exc}"
@@ -1329,6 +1364,7 @@ async def _run_llm_turn(
                                             "Telegram не подтвердил пакет сообщений; "
                                             "ход завершён уже выполненным действием."
                                         ),
+                                        terminal_tool_call_id=turn.terminal_tool_call_id,
                                     ),
                                 )
                             raise ReplyDeliveryError(
@@ -1351,9 +1387,10 @@ async def _run_llm_turn(
                                         "Не повторяй пакет: неподтверждённая отправка "
                                         "могла дойти. Ход завершён."
                                     ),
+                                    terminal_tool_call_id=turn.terminal_tool_call_id,
                                 ),
                             )
-                            if receipts is not None:
+                            if is_addressed:
                                 addressed_targets = [
                                     receipt for receipt in receipts
                                     if receipt.reply_mid is not None
@@ -1385,6 +1422,7 @@ async def _run_llm_turn(
                                         "Текстовые сообщения не отправлены; ход завершён "
                                         "уже выполненным действием."
                                     ),
+                                    terminal_tool_call_id=turn.terminal_tool_call_id,
                                 ),
                             )
                         if delivered or turn.reactions_made or turn.stickers_made:
@@ -1438,7 +1476,7 @@ async def _run_llm_turn(
                 reply = _clean_reply(reply)
 
                 if not reply:
-                    if turn.reacted or turn.sticker_sent:
+                    if turn.reactions_made or turn.sticker_sent:
                         # Ограничилась реакцией/стикером — валидный ответ.
                         await _save_assistant(
                             "",
@@ -1488,11 +1526,18 @@ async def _run_llm_turn(
                         logger.info(
                             f"💬 [magenta]Авто-серия из {len(auto_bubbles)} баблов[/]"
                         )
-                        sent_mid, delivered_bubbles = await _deliver_multi(
+                        delivered_receipts = await _deliver_multi(
                             auto_bubbles, target_mid, turn.status_message
                         )
+                        sent_mid = (
+                            delivered_receipts[0].message_id
+                            if delivered_receipts
+                            else None
+                        )
+                        delivered_bubbles = [item.text for item in delivered_receipts]
                     else:
                         sent_mid = await _deliver(reply, target_mid, turn.status_message)
+                        delivered_receipts = None
                         delivered_bubbles = None
                 except Exception as exc:
                     logger.exception(f"❌ Не удалось доставить ответ: {exc}")
@@ -1520,6 +1565,7 @@ async def _run_llm_turn(
                     if delivered_bubbles:
                         await _save_assistant(
                             "\n".join(delivered_bubbles),
+                            delivered_messages=delivered_receipts,
                             sent_mid=sent_mid,
                             provider_message=final_message,
                             provider_messages=provider_final_trace,

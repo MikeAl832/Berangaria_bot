@@ -77,6 +77,15 @@ class StreamedCompletionResponse:
     data: dict[str, Any] = field(default_factory=dict)
 
     def json(self) -> dict[str, Any]:
+        if self.data:
+            return self.data
+        if self.text:
+            try:
+                parsed = json.loads(self.text)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return self.data
+            if isinstance(parsed, dict):
+                return parsed
         return self.data
 
 
@@ -142,10 +151,19 @@ async def stream_chat_completion(
         if response.status_code != 200:
             body = await response.aread()
             error_text = body.decode("utf-8", errors="replace")
+            error_data: dict[str, Any] = {}
+            if error_text:
+                try:
+                    parsed = json.loads(error_text)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    error_data = parsed
             return StreamedCompletionResponse(
                 status_code=response.status_code,
                 headers=response_headers,
                 text=error_text,
+                data=error_data,
             )
 
         content_parts: list[str] = []
@@ -322,12 +340,18 @@ class TelegramStreamPreview:
         context,
         *,
         status_message=None,
+        turn=None,
         interval_seconds: float = 0.8,
         min_chars: int = 12,
     ) -> None:
         self.update = update
         self.context = context
-        self.status_message = status_message
+        self.turn = turn
+        self.status_message = (
+            status_message
+            if status_message is not None
+            else getattr(turn, "status_message", None)
+        )
         self.interval_seconds = max(0.0, interval_seconds)
         self.min_chars = max(1, min_chars)
         self.last_update = 0.0
@@ -365,7 +389,13 @@ class TelegramStreamPreview:
             # кусками ответа значит завести ровно то персистентное превью,
             # которое запрещено для групп (см. ветку else ниже).
             if self.status_message is not None and is_private:
-                await self.status_message.edit_text(preview)
+                try:
+                    await self.status_message.edit_text(preview)
+                except Exception as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        raise
+                if self.turn is not None:
+                    self.turn.status_text = preview
             elif is_private:
                 kwargs = {
                     "chat_id": self.update.effective_chat.id,
