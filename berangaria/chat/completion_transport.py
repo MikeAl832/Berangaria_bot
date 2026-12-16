@@ -10,6 +10,7 @@ from berangaria.chat.streaming import (
     IncompleteSSEError,
     StreamedCompletionResponse,
     TelegramStreamPreview,
+    provider_error_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,14 +27,8 @@ def _normalize_in_band_error(response: Any) -> Any:
     error = data.get("error") if isinstance(data, dict) else None
     if not isinstance(error, dict):
         return response
-    try:
-        status = int(error.get("code", 502))
-    except (TypeError, ValueError):
-        status = 502
-    if not 400 <= status <= 599:
-        status = 502
     return StreamedCompletionResponse(
-        status_code=status,
+        status_code=provider_error_status(error),
         headers=getattr(response, "headers", {}),
         text=json.dumps(data, ensure_ascii=False),
         data=data,
@@ -46,12 +41,13 @@ class CompletionRuntime:
 
     update: Any
     context: Any
-    mentioned: bool
     api_url: str
     streaming_enabled: bool
     update_interval_seconds: float
     preview_min_chars: int
     stream_chat_completion: Callable[..., Awaitable[Any]]
+    # Optional backward-compatibility no-op for callers still passing mentioned=.
+    mentioned: bool = False
 
 
 async def request_completion(
@@ -69,7 +65,6 @@ async def request_completion(
     preview = TelegramStreamPreview(
         runtime.update,
         runtime.context,
-        mentioned=runtime.mentioned,
         status_message=turn.status_message,
         interval_seconds=runtime.update_interval_seconds,
         min_chars=runtime.preview_min_chars,

@@ -29,6 +29,9 @@ MAX_URL_REDIRECTS = 5
 READ_URL_MAX_BYTES = 4 * 1024 * 1024
 READ_URL_TOTAL_TIMEOUT = 30.0
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_PREFIX = ipaddress.IPv6Network("64:ff9b:1::/48")
+
 
 def _check_rate_limit() -> bool:
     """Return True when another search call is allowed within the 60s window."""
@@ -169,6 +172,38 @@ def web_search(
         return f"Ошибка поиска: {exc}"
 
 
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only for globally routable unicast public IP addresses.
+
+    Rejects multicast, private, loopback, link-local, site-local, reserved,
+    unspecified, and IPv6 addresses embedding non-public IPv4 addresses
+    (IPv4-mapped, 6to4, Teredo, and NAT64).
+    """
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local or ip in _NAT64_LOCAL_PREFIX:
+            return False
+        if ip.ipv4_mapped is not None and not _is_public_ip(ip.ipv4_mapped):
+            return False
+        if ip.sixtofour is not None and not _is_public_ip(ip.sixtofour):
+            return False
+        if ip.teredo is not None and not all(_is_public_ip(addr) for addr in ip.teredo):
+            return False
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if not _is_public_ip(embedded_v4):
+                return False
+
+    return bool(
+        ip.is_global
+        and not ip.is_multicast
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
 def _validate_public_url(url: str) -> str:
     """Reject URLs targeting non-HTTP schemes, credentials, or private/local IPs.
 
@@ -206,7 +241,7 @@ def _validate_public_url(url: str) -> str:
 
     for raw_ip in addresses:
         ip = ipaddress.ip_address(raw_ip)
-        if not ip.is_global:
+        if not _is_public_ip(ip):
             raise ValueError("Доступ к локальным и служебным сетевым адресам запрещён.")
 
     return addresses[0]

@@ -4,6 +4,10 @@ import logging
 import re
 from collections.abc import Callable
 
+from berangaria.chat.history_rendering import (
+    is_chat_event_entry,
+    is_summary_entry,
+)
 from berangaria.config import FULL_DEBUG_LOGS
 from berangaria.core import state
 from berangaria.core.decisions import NoulAnswer, evaluate_decisions, noul_question
@@ -66,7 +70,11 @@ def build_search_query(
     """Build retrieval text from the most recent meaningful user messages."""
     candidates: list[str] = []
     for entry in reversed(history or []):
-        if entry.get("role") != "user":
+        if (
+            entry.get("role") != "user"
+            or is_summary_entry(entry)
+            or is_chat_event_entry(entry)
+        ):
             continue
         plain = extract_plain_text(entry.get("content", ""))
         if not is_meaningful_query(plain, min_chars=min_chars):
@@ -92,7 +100,11 @@ def build_relevance_query(
 ) -> str:
     """Return only the latest meaningful topic for fail-closed filtering."""
     for entry in reversed(history or []):
-        if entry.get("role") != "user":
+        if (
+            entry.get("role") != "user"
+            or is_summary_entry(entry)
+            or is_chat_event_entry(entry)
+        ):
             continue
         plain = extract_plain_text(entry.get("content", ""))
         if is_meaningful_query(plain, min_chars=min_chars):
@@ -218,6 +230,8 @@ def build_dialogue_snippet(
     for entry in reversed(history or []):
         role = entry.get("role")
         if role not in {"user", "assistant"}:
+            continue
+        if is_summary_entry(entry) or is_chat_event_entry(entry):
             continue
         if role == "user":
             plain = extract_plain_text(entry.get("content", ""))

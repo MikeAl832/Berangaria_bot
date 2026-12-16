@@ -1,3 +1,6 @@
+import asyncio
+import time
+
 import pytest
 
 from berangaria.core import state
@@ -131,3 +134,187 @@ def test_sticker_description_persists_across_ram_clear(monkeypatch, tmp_path):
     assert state.get_cached_media_description("stk-uniq-1") is None
     assert state.get_sticker_description("stk-uniq-1") == "кот в очках с надписью круто"
     assert state.get_cached_media_description("stk-uniq-1") == "кот в очках с надписью круто"
+
+
+def test_cleanup_old_chats_deletes_stale_chat_and_group_state_without_popping_locks(
+    monkeypatch, tmp_path
+):
+    """H13: cleans stale group state + SQLite and preserves lock instances."""
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "cleanup.db"))
+    state.init_db()
+
+    stale_time = time.time() - 80 * 3600
+    fresh_time = time.time() - 60
+
+    state.histories["group_-100"] = [{"role": "user", "content": "старое"}]
+    state.chat_tokens["group_-100"] = 123
+    state.api_call_count["group_-100"] = 4
+    state.last_activity["group_-100"] = stale_time
+    state.random_reply_cooldown[-100] = 10.0
+    state.group_activity_versions[-100] = 7
+    state.bot_presence_started_at[-100] = 5.0
+    state.save_history("group_-100")
+
+    state.histories["private_42"] = [{"role": "user", "content": "свежее"}]
+    state.last_activity["private_42"] = fresh_time
+    state.save_history("private_42")
+
+    turn_lock = state.get_turn_lock("group_-100")
+    history_lock = state.get_history_lock("group_-100")
+
+    removed = asyncio.run(state.cleanup_old_chats(max_age_hours=72))
+
+    assert removed == 1
+    assert "group_-100" not in state.histories
+    assert "group_-100" not in state.chat_tokens
+    assert "group_-100" not in state.api_call_count
+    assert "group_-100" not in state.last_activity
+    assert -100 not in state.random_reply_cooldown
+    assert -100 not in state.group_activity_versions
+    assert -100 not in state.bot_presence_started_at
+    # Объекты блокировок остаются на месте — split-lock гонка исключена.
+    assert state.get_turn_lock("group_-100") is turn_lock
+    assert state.get_history_lock("group_-100") is history_lock
+    assert "private_42" in state.histories
+
+    # Подтверждаем удаление в SQLite.
+    state.histories.clear()
+    assert state.load_all_histories() == 1
+    assert "private_42" in state.histories
+    assert "group_-100" not in state.histories
+
+
+def test_cleanup_old_chats_preserves_ram_when_sqlite_delete_fails(
+    monkeypatch, tmp_path
+):
+    """H13: RAM must not be mutated if delete_history() returns False."""
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "cleanup_fail.db"))
+    state.init_db()
+
+    stale_time = time.time() - 80 * 3600
+    state.histories["group_-200"] = [{"role": "user", "content": "x"}]
+    state.chat_tokens["group_-200"] = 50
+    state.api_call_count["group_-200"] = 2
+    state.last_activity["group_-200"] = stale_time
+    state.random_reply_cooldown[-200] = 1.0
+    state.group_activity_versions[-200] = 3
+    state.bot_presence_started_at[-200] = 2.0
+    state.save_history("group_-200")
+
+    def failing_delete(key: str) -> bool:
+        # До возврата из delete_history RAM ещё обязана быть нетронутой.
+        assert key in state.histories
+        assert key in state.last_activity
+        return False
+
+    monkeypatch.setattr(state, "delete_history", failing_delete)
+
+    removed = asyncio.run(state.cleanup_old_chats(max_age_hours=72))
+
+    assert removed == 0
+    assert "group_-200" in state.histories
+    assert "group_-200" in state.chat_tokens
+    assert "group_-200" in state.api_call_count
+    assert "group_-200" in state.last_activity
+    assert -200 in state.random_reply_cooldown
+    assert -200 in state.group_activity_versions
+    assert -200 in state.bot_presence_started_at
+
+
+def test_cleanup_old_chats_skips_locked_and_buffered_chats(monkeypatch, tmp_path):
+    """H13: chats with active turns, held history locks, or pending buffers are skipped."""
+    from berangaria.chat import media_handlers
+
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "cleanup_busy.db"))
+    state.init_db()
+
+    stale_time = time.time() - 80 * 3600
+    keys = [
+        "group_-101",
+        "group_-102",
+        "group_-103",
+        "private_55",
+        "group_-104",
+        "private_66",
+        "group_-105",
+    ]
+    for key in keys:
+        state.histories[key] = [{"role": "user", "content": key}]
+        state.last_activity[key] = stale_time
+        state.save_history(key)
+
+    state.message_buffer["-103_42"] = {"messages": [{"text": "hi"}]}
+    state.message_buffer["55_55"] = {"messages": [{"text": "hi"}]}
+    monkeypatch.setitem(media_handlers.album_buffer, "-104_42_mg1", {"items": []})
+    monkeypatch.setitem(media_handlers.album_buffer, "66_66_mg2", {"items": []})
+
+    async def scenario():
+        async with state.get_turn_lock("group_-101"), state.get_history_lock("group_-102"):
+            return await state.cleanup_old_chats(max_age_hours=72)
+
+    removed = asyncio.run(scenario())
+
+    assert removed == 1
+    assert "group_-105" not in state.histories
+    for protected in keys[:-1]:
+        assert protected in state.histories
+        assert protected in state.last_activity
+
+
+def test_cleanup_old_chats_enforces_lock_order_and_rechecks_activity(
+    monkeypatch, tmp_path
+):
+    """H13: acquires turn_lock before history_lock and re-checks activity after acquire."""
+    monkeypatch.setattr(state, "DB_PATH", str(tmp_path / "cleanup_race.db"))
+    state.init_db()
+
+    stale_time = time.time() - 80 * 3600
+    state.histories["private_77"] = [{"role": "user", "content": "old"}]
+    state.last_activity["private_77"] = stale_time
+    state.save_history("private_77")
+
+    order: list[str] = []
+
+    class TrackingTurnLock:
+        def __init__(self):
+            self._inner = asyncio.Lock()
+
+        def locked(self):
+            return self._inner.locked()
+
+        async def __aenter__(self):
+            await self._inner.acquire()
+            order.append("turn")
+            # Эмулируем приход активности прямо перед завершением захвата turn_lock.
+            state.touch_activity("private_77")
+            return self
+
+        async def __aexit__(self, *args):
+            self._inner.release()
+
+    class TrackingHistoryLock:
+        def __init__(self):
+            self._inner = asyncio.Lock()
+
+        def locked(self):
+            return self._inner.locked()
+
+        async def __aenter__(self):
+            await self._inner.acquire()
+            order.append("history")
+            return self
+
+        async def __aexit__(self, *args):
+            self._inner.release()
+
+    state._turn_locks["private_77"] = TrackingTurnLock()
+    state._history_locks["private_77"] = TrackingHistoryLock()
+
+    removed = asyncio.run(state.cleanup_old_chats(max_age_hours=72))
+
+    assert removed == 0
+    assert order == ["turn", "history"]
+    assert "private_77" in state.histories
+    state.histories.clear()
+    assert state.load_all_histories() == 1
+    assert "private_77" in state.histories

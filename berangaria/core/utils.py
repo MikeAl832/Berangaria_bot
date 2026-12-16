@@ -125,6 +125,19 @@ _TRIVIAL_USER_TOKENS = {
     for token in re.findall(r"\w+", phrase)
 }
 
+# Посессивные квантификаторы (Python 3.11+) и непересекающиеся группы
+# гарантируют линейное время без катастрофического backtracking (ReDoS).
+_LAUGHTER_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"(?:а++|п++|б)?+х++(?:(?:а++(?:п++|б)?+|п++|б)х++)++[ап]*+|"
+    r"(?:а++|п++|б)х{2,}+а++[ап]*+|"
+    r"(?:о++|п++|б)?+х++(?:о++(?:п++|б)?+х++)++[оп]*+|"
+    r"рж[уа]++|лол++|кек++|"
+    r"a*+h++(?:a++h++)++a*+|l++m++f*+a++o++|x++d++"
+    r")$",
+    re.IGNORECASE,
+)
+
 
 def now_local() -> datetime:
     """Текущее время в часовом поясе бота (по умолчанию Europe/Moscow)."""
@@ -168,17 +181,16 @@ def is_low_signal_user_text(text: str | None, *, min_alnum: int = 12) -> bool:
     if normalized in _TRIVIAL_USER_TEXTS:
         return True
     words = normalized.split()
-    if words and all(word in _TRIVIAL_USER_TOKENS for word in words):
+    if words and all(
+        word in _TRIVIAL_USER_TOKENS or bool(_LAUGHTER_TOKEN_RE.fullmatch(word))
+        for word in words
+    ):
         return True
     if is_url_only_text(text):
         return True
     alnum_chars = sum(1 for ch in normalized if ch.isalnum())
     return alnum_chars < min_alnum
 
-
-def get_bot_real_name(context: ContextTypes.DEFAULT_TYPE) -> str:
-    """Возвращает имя бота из Telegram."""
-    return context.bot.first_name
 
 def calculate_random_reply_probability(
     history: list[dict],
@@ -346,7 +358,7 @@ def is_bot_mentioned(
         return False, None
 
     message_text = update.message.text or update.message.caption or ""
-    bot_real_name = get_bot_real_name(context)
+    bot_real_name = context.bot.first_name
     bot_username = context.bot.username
 
     if (
@@ -399,7 +411,7 @@ def _mime_from_media_path(path: str, default: str = "image/jpeg") -> str:
 async def _download_media_bytes(
     file_id: str, context: ContextTypes.DEFAULT_TYPE, *, file_size: int | None = None
 ) -> tuple[bytes, str]:
-    """Download small files via Bot API and larger files via the bot Telethon session."""
+    """Download media bytes via Telegram's cloud Bot API (up to 20 MiB)."""
     raw = await download_telegram_file(context, file_id, file_size=file_size)
     if not raw:
         raise RuntimeError("Telegram returned empty media")
@@ -465,6 +477,52 @@ def escape_user_text(text: str) -> str:
     return text.replace('[', '(').replace(']', ')')
 
 
+_INTERNAL_TAG_SCAN_RE = re.compile(
+    r"(?P<reasoning><\|channel>.*?<channel\|>|<think>.*?</think>)"
+    r"|(?P<fenced>(?<!`)(?P<fence>`{3,})(?!`).*?(?<!`)(?P=fence)(?!`))"
+    r"|(?P<inline2>(?<!`)``(?:[^`\n]|`(?!`))+``(?!`))"
+    r"|(?P<inline1>(?<!`)`[^`\n]+`(?!`))"
+    r"|(?P<control><\|[^\n]*?\|>)"
+    r"|(?P<memory>\[Context from memory(?:\s*:[^\]]*)?\])"
+    r"|(?P<handle>\[#\d+\](?:\s*(?:,|и|или)\s*\[#\d+\])*)",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def _unique_sentinel(text: str, base: str = "\ufdd0") -> str:
+    sentinel = base
+    while sentinel in text:
+        sentinel += "_"
+    return sentinel
+
+
+def _tidy_stripped_tag_gaps(text: str, marker: str) -> str:
+    """Tidy horizontal whitespace and stray punctuation left by stripped tags."""
+    esc = re.escape(marker)
+    # Collapse adjacent stripped tags on the same line into one gap marker.
+    text = re.sub(rf"{esc}(?:[ \t]*{esc})+", marker, text)
+    # Collapse comma/semicolon/colon left immediately before sentence punctuation
+    # or a duplicate comma (without touching dotted tokens like ".env").
+    text = re.sub(rf"(?<=\S)[ \t]*[,;:]+[ \t]*{esc}[ \t]*([.!?])(?!\w)", r"\1", text)
+    text = re.sub(rf"(?<=\S)[ \t]*,[ \t]*{esc}[ \t]*,(?!\w)", ",", text)
+    # Remove stray horizontal space before punctuation where a tag was removed.
+    text = re.sub(rf"(?<=\S)[ \t]*{esc}[ \t]*([,.;:!?])(?!\w)", r"\1", text)
+    # Tighten asymmetric brackets/parens around a stripped tag.
+    text = re.sub(rf"(?<=\S)[ \t]*{esc}[ \t]*(?=[)\]»])", "", text)
+    text = re.sub(rf"(?<=[(\[«])[ \t]*{esc}[ \t]*", "", text)
+    # Collapse redundant horizontal spaces left between tokens on the same line
+    # without touching leading indentation or newlines.
+    text = re.sub(rf"(?<=\S)[ \t]+{esc}[ \t]+(?=\S)", " ", text)
+    text = re.sub(rf"(?<=\S)[ \t]{{2,}}{esc}(?=\S)", " ", text)
+    text = re.sub(rf"(?<=\S){esc}[ \t]{{2,}}(?=\S)", " ", text)
+    # Clean tag-only lines, trailing spaces before EOL, and spaces after leading
+    # tags while keeping line indentation intact.
+    text = re.sub(rf"(?m)^[ \t]*{esc}[ \t]*(?=$|\r?\n)", "", text)
+    text = re.sub(rf"(?<=\S)[ \t]*{esc}[ \t]*(?=$|\r?\n)", "", text)
+    text = re.sub(rf"(?m)^([ \t]*){esc}[ \t]*", r"\1", text)
+    return text.replace(marker, "")
+
+
 def strip_internal_tags(text: str) -> str:
     """Убирает служебные токены модели из текста, предназначенного пользователю.
 
@@ -475,25 +533,32 @@ def strip_internal_tags(text: str) -> str:
     """
     if not text:
         return ''
+    if '<' not in text and '[' not in text:
+        return text.strip()
 
-    text = re.sub(r'<\|channel\>.*?<channel\|>', '', text, flags=re.DOTALL).strip()
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
-    text = re.sub(r'<\|.*?\|>', '', text).strip()
+    sentinel = _unique_sentinel(text)
+    marker = f"{sentinel}M{sentinel}"
+    protected: list[tuple[str, str]] = []
+    has_marker = False
 
-    text = re.sub(
-        r'\[Context from memory(?:\s*:[^\]]*)?\]',
-        'долгосрочной памяти',
-        text,
-        flags=re.IGNORECASE,
-    )
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal has_marker
+        if match.lastgroup in ("fenced", "inline2", "inline1"):
+            placeholder = f"{sentinel}C{len(protected)}{sentinel}"
+            protected.append((placeholder, match.group(0)))
+            return placeholder
+        if match.lastgroup == "memory":
+            return "долгосрочной памяти"
+        has_marker = True
+        return marker
 
-    # [#N] — внутренние reply-хэндлы для инструментов. Модель иногда всё же
-    # цитирует их вопреки системному промпту, поэтому не выпускаем их в Telegram.
-    text = re.sub(r'\[#\d+\](?:\s*(?:,|и|или)\s*\[#\d+\])*', '', text)
-    text = re.sub(r'\s+([,.;:!?])', r'\1', text)
-    text = re.sub(r'[,;:]+([.!?])', r'\1', text)
-    text = re.sub(r'[ \t]{2,}', ' ', text)
-    return text.strip()
+    cleaned = _INTERNAL_TAG_SCAN_RE.sub(_replace, text)
+    if has_marker:
+        cleaned = _tidy_stripped_tag_gaps(cleaned, marker)
+    cleaned = cleaned.strip()
+    for placeholder, original in protected:
+        cleaned = cleaned.replace(placeholder, original)
+    return cleaned
 
 
 def get_video_duration(video_obj) -> float:

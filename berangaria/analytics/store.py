@@ -61,14 +61,8 @@ def init_schema() -> None:
         "CREATE INDEX IF NOT EXISTS idx_analytics_events_chat_time "
         "ON analytics_events(chat_id, occurred_at)"
     )
-    state._db_execute(
-        "CREATE INDEX IF NOT EXISTS idx_analytics_events_actor_time "
-        "ON analytics_events(actor_id, occurred_at)"
-    )
-    state._db_execute(
-        "CREATE INDEX IF NOT EXISTS idx_analytics_events_target_time "
-        "ON analytics_events(target_user_id, occurred_at)"
-    )
+    state._db_execute("DROP INDEX IF EXISTS idx_analytics_events_actor_time")
+    state._db_execute("DROP INDEX IF EXISTS idx_analytics_events_target_time")
     state._db_execute(
         "CREATE TABLE IF NOT EXISTS analytics_llm_usage ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "

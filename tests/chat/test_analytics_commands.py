@@ -144,3 +144,108 @@ def test_format_ping_reply_handles_never_updated(monkeypatch):
     )
     text = handlers._format_ping_reply()
     assert text == "pong\nuptime=n/a since_update=never updates=0 pid=1"
+
+
+def test_dashboard_errors_keeps_up_to_120_chars_and_normalizes_whitespace(monkeypatch):
+    from berangaria.chat import analytics_ui
+
+    long_cause = (
+        "chat=-1001234567890:   Upstream timeout\n"
+        "while connecting to <api> & retry exhausted after 5 attempts"
+    )
+    over_limit = "prefix " + ("x" * 150)
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_recent_alerts",
+        lambda period, limit=8: [
+            {
+                "occurred_at": 1_800_000_000.0,
+                "category": "LLM",
+                "message": long_cause,
+                "count": 2,
+            },
+            {
+                "occurred_at": 1_800_000_060.0,
+                "category": "DB",
+                "message": over_limit,
+                "count": 1,
+            },
+            {
+                "occurred_at": 1_800_000_120.0,
+                "category": "Misc",
+                "message": "   \n  ",
+                "count": 1,
+            },
+        ],
+    )
+
+    text, _ = analytics_ui.render_dashboard("errors", "7d")
+
+    expected_normalized = (
+        "chat=-1001234567890: Upstream timeout "
+        "while connecting to <api> & retry exhausted after 5 attempts"
+    )
+    assert len(expected_normalized) > 40
+    assert f"  {expected_normalized}" in text
+    assert "&lt;" not in text
+    assert "&amp;" not in text
+    assert f"  {over_limit[:120]}\n" in text
+    assert "x" * 121 not in text
+    assert "  (без описания)" in text
+    assert "Без имени" not in text
+
+
+def test_render_dashboard_queries_tracking_started_only_for_overview(monkeypatch):
+    from berangaria.chat import analytics_ui
+
+    tracking_calls = []
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_tracking_started_at",
+        lambda: tracking_calls.append(1) or 1_800_000_000.0,
+    )
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_overview",
+        lambda period: {
+            "prompt_tokens": 100,
+            "cached_tokens": 50,
+            "cost_microusd": 1000,
+            "requests": 2,
+            "total_tokens": 120,
+            "messages": 5,
+            "active_users": 2,
+            "assistant_replies": 2,
+            "bot_reactions": 1,
+            "incoming_reactions": 0,
+        },
+    )
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_leaderboards",
+        lambda period, limit=5: {
+            "messages": [],
+            "cost": [],
+            "replies": [],
+            "bot_reactions": [],
+        },
+    )
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_activity",
+        lambda period: {"hours": [], "weekdays": []},
+    )
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_recent_alerts",
+        lambda period, limit=8: [],
+    )
+
+    for page in ("leaders", "activity", "errors"):
+        text, _ = analytics_ui.render_dashboard(page, "7d")
+        assert "Собирается с " not in text
+    assert tracking_calls == []
+
+    overview_text, _ = analytics_ui.render_dashboard("overview", "7d")
+    assert "Собирается с " in overview_text
+    assert tracking_calls == [1]

@@ -1,10 +1,20 @@
 """Pure conversion between persisted chat history and provider messages."""
 
 import copy
+import math
 import re
 
 from berangaria.core import state
 from berangaria.core.utils import strip_tiktok_urls
+
+_EVENT_TAG_RE = re.compile(r"(?:^|\s)\[Event:\s*")
+_METADATA_TAG_RE = re.compile(
+    r"\[(?:Image description|Video description|Audio description|"
+    r"Context from memory|Previous conversation summary|User|Owner|Bot|Time|"
+    r"Event|Reply to|Quoted message|Selected quote|Forwarded from[^:\]]*):"
+    r"(?:[^\[\]]|\[(?!Message:))*?\]",
+    flags=re.DOTALL,
+)
 
 
 def build_sid_map(history: list) -> dict:
@@ -229,29 +239,127 @@ def renumber_sids(entries: list) -> None:
             message["sid"] = sequence
 
 
-def extract_plain_text(content) -> str:
-    """Extract user text from a structured persisted history entry."""
+def _extract_content_text(content) -> str:
+    """Return raw text from persisted string or multipart history content."""
     if isinstance(content, list):
         content = next(
             (
                 part.get("text", "")
                 for part in content
-                if part.get("type") == "text"
+                if isinstance(part, dict) and part.get("type") == "text"
             ),
             "",
         )
-    if not isinstance(content, str):
+    return content if isinstance(content, str) else ""
+
+
+def is_summary_entry(entry: dict) -> bool:
+    """Return True if a history row is a synthesized conversation summary."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("is_summary"):
+        return True
+    if entry.get("role") != "user":
+        return False
+    text = _extract_content_text(entry.get("content", ""))
+    return text.lstrip().startswith("[Previous conversation summary:")
+
+
+def is_chat_event_entry(entry: dict) -> bool:
+    """Return True if a history row represents a Telegram chat or service event."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("role") == "event" or entry.get("is_event"):
+        return True
+    if entry.get("role") != "user":
+        return False
+    text = _extract_content_text(entry.get("content", ""))
+    return bool(text and "[Message:" not in text and _EVENT_TAG_RE.search(text))
+
+
+def _entry_timestamp(entry: dict) -> float | None:
+    raw = entry.get("created_at")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    ts = float(raw)
+    return ts if math.isfinite(ts) else None
+
+
+def filter_recent_chat_entries(
+    history: list[dict],
+    *,
+    current_created_at: float | None = None,
+    max_age_seconds: float | None = None,
+    keep_last: bool = False,
+) -> list[dict]:
+    """Return user/assistant chat turns excluding summaries, events, and stale rows.
+
+    When ``current_created_at`` and a positive ``max_age_seconds`` are given,
+    rows older than ``max_age_seconds`` are excluded. Legacy rows without a
+    valid ``created_at`` inherit the timestamp of the nearest preceding dated
+    chat row (their chronological lower bound) and are excluded if no fresh
+    preceding dated row exists.
+    """
+    chat_entries = [
+        entry
+        for entry in (history or [])
+        if isinstance(entry, dict)
+        and entry.get("role") in {"user", "assistant"}
+        and not is_summary_entry(entry)
+        and not is_chat_event_entry(entry)
+    ]
+    if not chat_entries:
+        return []
+
+    enforce_age = (
+        current_created_at is not None
+        and not isinstance(current_created_at, bool)
+        and isinstance(current_created_at, (int, float))
+        and math.isfinite(float(current_created_at))
+        and max_age_seconds is not None
+        and not isinstance(max_age_seconds, bool)
+        and isinstance(max_age_seconds, (int, float))
+        and math.isfinite(float(max_age_seconds))
+        and float(max_age_seconds) > 0
+    )
+    if not enforce_age:
+        return chat_entries
+
+    now_ts = float(current_created_at)
+    limit = float(max_age_seconds)
+    to_check = chat_entries[:-1] if keep_last else chat_entries
+    fresh: list[dict] = []
+    last_known_ts: float | None = None
+    for entry in to_check:
+        entry_ts = _entry_timestamp(entry)
+        if entry_ts is not None:
+            last_known_ts = entry_ts
+            effective_ts = entry_ts
+        else:
+            effective_ts = last_known_ts
+        if effective_ts is None or now_ts - effective_ts > limit:
+            continue
+        fresh.append(entry)
+
+    if keep_last:
+        fresh.append(chat_entries[-1])
+    return fresh
+
+
+def extract_plain_text(content) -> str:
+    """Extract user text from a structured persisted history entry."""
+    text_content = _extract_content_text(content)
+    if not text_content:
         return ""
 
-    message_match = re.search(r"\[Message:\s*(.*?)\]", content, flags=re.DOTALL)
+    if text_content.lstrip().startswith("[Previous conversation summary:"):
+        return ""
+    if "[Message:" not in text_content and _EVENT_TAG_RE.search(text_content):
+        return ""
+
+    message_match = re.search(r"\[Message:\s*(.*?)\]", text_content, flags=re.DOTALL)
     if message_match:
         return strip_tiktok_urls(message_match.group(1).strip())
 
-    text = re.sub(
-        r"\[(?:Image description|Video description|Context from memory|User|Time|"
-        r"Reply to|Quoted message|Selected quote|Forwarded from [^]]+):"
-        r"(?:[^\[\]]|\[(?!Message:))*?\]",
-        "",
-        content,
-    )
+    text = _METADATA_TAG_RE.sub("", text_content)
     return strip_tiktok_urls(text.strip())

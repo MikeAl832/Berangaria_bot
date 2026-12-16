@@ -44,5 +44,3 @@ def initialize_memory(attempts: int = 1, delay_seconds: float = 2.0):
                 f"повтор {attempt + 1}/{total_attempts} через {delay_seconds:.1f}с"
             )
             time.sleep(max(0.0, delay_seconds))
-
-    return None

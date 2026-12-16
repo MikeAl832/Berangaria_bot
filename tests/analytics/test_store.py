@@ -140,3 +140,41 @@ def test_record_alert_logs_when_schema_is_not_ready(tmp_path, monkeypatch, caplo
         )
 
     assert "схема не готова" in caplog.text
+
+
+def test_init_schema_drops_unused_event_indexes_and_keeps_usage_user_index(isolated_db):
+    from berangaria.core import state
+
+    def _index_names() -> set[str]:
+        rows = state._db_execute(
+            "SELECT name FROM sqlite_master WHERE type='index'",
+            fetch=True,
+        )
+        return {str(row[0]) for row in (rows or [])}
+
+    # Fresh schema must not create the two unused event indexes, but keeps user usage index.
+    initial = _index_names()
+    assert "idx_analytics_events_actor_time" not in initial
+    assert "idx_analytics_events_target_time" not in initial
+    assert "idx_analytics_usage_user_time" in initial
+
+    # Simulate an existing DB that still has both legacy indexes; init_db() drops them.
+    state._db_execute(
+        "CREATE INDEX idx_analytics_events_actor_time "
+        "ON analytics_events(actor_id, occurred_at)"
+    )
+    state._db_execute(
+        "CREATE INDEX idx_analytics_events_target_time "
+        "ON analytics_events(target_user_id, occurred_at)"
+    )
+    assert {
+        "idx_analytics_events_actor_time",
+        "idx_analytics_events_target_time",
+    }.issubset(_index_names())
+
+    state.init_db()
+
+    after = _index_names()
+    assert "idx_analytics_events_actor_time" not in after
+    assert "idx_analytics_events_target_time" not in after
+    assert "idx_analytics_usage_user_time" in after

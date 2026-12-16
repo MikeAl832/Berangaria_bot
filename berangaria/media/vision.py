@@ -60,11 +60,6 @@ VISION_FAILED_VIDEO = (
     "не выдумывай содержимое; если пользователь настаивает на описании — "
     "попроси скинуть это видео ещё раз)"
 )
-VISION_FAILED_AUDIO = (
-    "(технический сбой: аудио получено, но распознать не удалось; "
-    "не выдумывай, что было сказано; если пользователь настаивает — "
-    "попроси скинуть голосовое ещё раз)"
-)
 VISION_FAILED_DOWNLOAD_VIDEO = "(не удалось скачать видео)"
 VISION_FAILED_DOWNLOAD_STICKER = "(не удалось скачать стикер)"
 
@@ -76,7 +71,6 @@ def is_uncacheable_media_description(text: str | None) -> bool:
     if text in {
         VISION_FAILED_IMAGE,
         VISION_FAILED_VIDEO,
-        VISION_FAILED_AUDIO,
         VISION_FAILED_DOWNLOAD_VIDEO,
         VISION_FAILED_DOWNLOAD_STICKER,
     }:
@@ -141,7 +135,9 @@ def _video_prompt(duration: float) -> str:
 # ========================== GEMINI API ==========================
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_UPLOAD_API_BASE = "https://generativelanguage.googleapis.com/upload/v1beta"
 GEMINI_INLINE_MAX_BYTES = 18 * 1024 * 1024  # ~18MB inline limit with buffer
+_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
 
 
 GEMINI_GENERATE_MAX_ATTEMPTS = 3
@@ -154,16 +150,15 @@ async def _gemini_generate_content(client, url, payload, headers, *, label: str)
     Includes HTTP 400: some INVALID_ARGUMENT responses are transient around
     media readiness; permanent bad payloads still fail after the last attempt.
     """
-    last = None
-    for attempt in range(1, GEMINI_GENERATE_MAX_ATTEMPTS + 1):
+    max_attempts = max(1, GEMINI_GENERATE_MAX_ATTEMPTS)
+    for attempt in range(1, max_attempts + 1):
         response = await client.post(url, json=payload, headers=headers)
-        last = response
         if response.status_code == 200:
             return response
         body = response.text[:300]
         will_retry = (
             response.status_code in GEMINI_GENERATE_RETRY_STATUSES
-            and attempt < GEMINI_GENERATE_MAX_ATTEMPTS
+            and attempt < max_attempts
         )
         if will_retry:
             delay = min(8.0, float(2 ** (attempt - 1)))
@@ -172,7 +167,7 @@ async def _gemini_generate_content(client, url, payload, headers, *, label: str)
                 label,
                 response.status_code,
                 attempt,
-                GEMINI_GENERATE_MAX_ATTEMPTS,
+                max_attempts,
                 delay,
                 body,
             )
@@ -183,11 +178,10 @@ async def _gemini_generate_content(client, url, payload, headers, *, label: str)
             label,
             response.status_code,
             attempt,
-            GEMINI_GENERATE_MAX_ATTEMPTS,
+            max_attempts,
             body,
         )
         return response
-    return last
 
 
 
@@ -313,7 +307,7 @@ async def _gemini_upload_file(file_path: str, mime: str) -> str | None:
     file_name = os.path.basename(file_path)
 
     # 1) Старт сессии загрузки
-    start_url = f"{GEMINI_API_BASE}/files"
+    start_url = f"{GEMINI_UPLOAD_API_BASE}/files"
     start_headers = {
         "x-goog-api-key": GEMINI_API_KEY,
         "X-Goog-Upload-Protocol": "resumable",
@@ -337,6 +331,8 @@ async def _gemini_upload_file(file_path: str, mime: str) -> str | None:
             return None
 
         # 2) Загрузка содержимого
+        delete_target = ""
+        keep_remote_file = False
         try:
             file_bytes = await asyncio.to_thread(Path(file_path).read_bytes)
             up_headers = {
@@ -347,11 +343,24 @@ async def _gemini_upload_file(file_path: str, mime: str) -> str | None:
             r2 = await client.post(upload_url, headers=up_headers, content=file_bytes)
             r2.raise_for_status()
             data = r2.json()
-            file_info = data.get("file") or {}
-            file_uri = file_info.get("uri")
-            file_name_id = file_info.get("name")  # files/abc123
-            if not file_uri:
-                logger.error(f"Gemini upload finalize: нет uri в ответе: {data}")
+            file_info = data.get("file") if isinstance(data, dict) else None
+            if not isinstance(file_info, dict):
+                file_info = {}
+            raw_uri = file_info.get("uri")
+            raw_name = file_info.get("name")
+            file_uri = raw_uri.strip() if isinstance(raw_uri, str) else ""
+            file_name_id = (
+                raw_name.strip().lstrip("/") if isinstance(raw_name, str) else ""
+            )
+            delete_target = (
+                file_uri
+                if re.search(r"files/[^/?#]+", file_uri)
+                else file_name_id
+            )
+            if not file_uri or not file_name_id:
+                logger.error(
+                    f"Gemini upload finalize: нет uri или name в ответе: {data}"
+                )
                 return None
             logger.info(f"📤 Gemini Files: загружено {file_name_id} ({file_size} байт)")
 
@@ -370,11 +379,13 @@ async def _gemini_upload_file(file_path: str, mime: str) -> str | None:
                     backoff = min(backoff * 1.5, GEMINI_UPLOAD_BACKOFF_MAX)
                     continue
                 
-                state = pr.json().get("state", "")
+                poll_data = pr.json()
+                state = poll_data.get("state", "")
                 if state == "ACTIVE":
+                    keep_remote_file = True
                     return file_uri
                 if state == "FAILED":
-                    logger.error(f"Gemini обработка файла FAILED: {pr.json()}")
+                    logger.error(f"Gemini обработка файла FAILED: {poll_data}")
                     return None
                 
                 await asyncio.sleep(backoff)
@@ -386,6 +397,9 @@ async def _gemini_upload_file(file_path: str, mime: str) -> str | None:
         except Exception as e:
             logger.error(f"Gemini upload finalize: {e}")
             return None
+        finally:
+            if delete_target and not keep_remote_file:
+                await _gemini_delete_file(delete_target)
 
 
 async def _gemini_delete_file(file_uri: str) -> None:
@@ -403,6 +417,14 @@ async def _gemini_delete_file(file_uri: str) -> None:
             await client.delete(url, headers={"x-goog-api-key": GEMINI_API_KEY})
     except Exception as e:
         logger.debug(f"Gemini delete file ignored: {e}")
+
+
+def _schedule_gemini_delete_file(file_uri: str) -> asyncio.Task[None]:
+    """Schedule best-effort deletion while holding a strong task reference."""
+    task = asyncio.create_task(_gemini_delete_file(file_uri))
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 
 async def _gemini_describe_video(video_path: str, mime: str, caption: str, duration: float) -> str:
@@ -486,7 +508,7 @@ async def _gemini_describe_video(video_path: str, mime: str, caption: str, durat
     finally:
         # Подчищаем за собой загруженный файл из Gemini Files API
         if file_uri:
-            asyncio.create_task(_gemini_delete_file(file_uri))
+            _schedule_gemini_delete_file(file_uri)
 
 
 _AUDIO_PROMPT = (
@@ -581,7 +603,7 @@ async def _gemini_transcribe_audio(audio_path: str, mime: str, caption: str = ""
         return ""
     finally:
         if file_uri:
-            asyncio.create_task(_gemini_delete_file(file_uri))
+            _schedule_gemini_delete_file(file_uri)
 
 
 # ========================== ПУБЛИЧНЫЙ API ==========================

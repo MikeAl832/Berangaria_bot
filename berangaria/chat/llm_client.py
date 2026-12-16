@@ -50,12 +50,12 @@ from berangaria.chat.reply_formatting import (
     split_conversational_bubbles as _split_conversational_bubbles,
 )
 from berangaria.chat.reply_formatting import (
-    split_for_telegram,
-)
-from berangaria.chat.reply_formatting import (
     strip_markdown as _strip_markdown,
 )
-from berangaria.chat.streaming import stream_chat_completion
+from berangaria.chat.streaming import (
+    _safe_error_value,
+    stream_chat_completion,
+)
 from berangaria.chat.turn_outcome import TurnOutcome
 from berangaria.config import (
     CHAT_API_URL,
@@ -122,15 +122,8 @@ _renumber_sids = renumber_sids
 SUMMARY_INTERVAL = _SUMMARY_INTERVAL
 markdown_to_html = _markdown_to_html
 strip_markdown = _strip_markdown
-_split_for_telegram = split_for_telegram
 
 logger = logging.getLogger(__name__)
-
-
-def _safe_error_value(value, *, max_chars=160):
-    """Compact one provider error field for logs without dumping the raw body."""
-    text = " ".join(str(value or "unknown").split())
-    return text[:max_chars]
 
 
 def _normalize_provider_pin(value: object) -> str:
@@ -189,20 +182,6 @@ def _rate_limit_retry_delay(response, failure_number):
             pass
     base_delay = min(30.0, 5.0 * (2 ** max(0, failure_number - 1)))
     return min(30.0, max(1.0, base_delay * random.uniform(0.9, 1.1))), "backoff"
-
-
-def _message_reasoning_len(message: dict) -> int:
-    """Length of provider reasoning, whether DeepSeek- or OpenAI-shaped."""
-    reasoning_content = message.get("reasoning_content")
-    if isinstance(reasoning_content, str) and reasoning_content:
-        return len(reasoning_content)
-    reasoning = message.get("reasoning")
-    if isinstance(reasoning, str) and reasoning:
-        return len(reasoning)
-    if isinstance(reasoning, dict):
-        text = reasoning.get("content") or reasoning.get("text") or ""
-        return len(text) if isinstance(text, str) else 0
-    return 0
 
 
 def _estimate_request_cost(
@@ -271,6 +250,89 @@ def _build_payload_prefix() -> list[dict]:
     ]
 
 
+def _strip_unanswered_tool_calls(
+    message: dict,
+    *,
+    finish_reason: str = "",
+    key: str = "",
+) -> dict:
+    """Return a copy of a non-executed final assistant message without tool_calls."""
+    copied = copy.deepcopy(message)
+    if not copied.get("role"):
+        copied["role"] = "assistant"
+    had_tool_calls = "tool_calls" in copied
+    raw_calls = copied.pop("tool_calls", None)
+    if raw_calls:
+        logger.warning(
+            "⚠️ [yellow]Игнорирую невыполненные tool_calls при finish_reason=%r[/] (ключ=%s)",
+            finish_reason,
+            key,
+        )
+    if had_tool_calls and copied.get("content") is None:
+        copied["content"] = ""
+    return copied
+
+
+def _sanitize_provider_trace(trace: list[dict]) -> list[dict]:
+    """Guarantee no assistant tool_call is persisted without a matching tool result."""
+    sanitized: list[dict] = []
+    idx = 0
+    while idx < len(trace):
+        msg = trace[idx]
+        role = msg.get("role")
+        if role == "tool":
+            # Drop orphan tool messages not paired with a preceding assistant tool_calls.
+            idx += 1
+            continue
+        if role == "assistant" and "tool_calls" in msg:
+            raw_calls = msg.get("tool_calls")
+            idx += 1
+            tool_block: list[dict] = []
+            while idx < len(trace) and trace[idx].get("role") == "tool":
+                tool_block.append(trace[idx])
+                idx += 1
+
+            answered_ids = {
+                item.get("tool_call_id")
+                for item in tool_block
+                if isinstance(item.get("tool_call_id"), str)
+                and item.get("tool_call_id")
+            }
+            valid_calls = [
+                call
+                for call in (raw_calls if isinstance(raw_calls, list) else [])
+                if isinstance(call, dict)
+                and isinstance(call.get("id"), str)
+                and call["id"]
+                and call["id"] in answered_ids
+            ]
+            if valid_calls:
+                valid_ids = {call["id"] for call in valid_calls}
+                if not isinstance(raw_calls, list) or len(valid_calls) != len(raw_calls):
+                    msg = copy.deepcopy(msg)
+                    msg["tool_calls"] = valid_calls
+                sanitized.append(msg)
+                emitted_tool_ids: set[str] = set()
+                for tool_msg in tool_block:
+                    tool_id = tool_msg.get("tool_call_id")
+                    if tool_id in valid_ids and tool_id not in emitted_tool_ids:
+                        sanitized.append(tool_msg)
+                        emitted_tool_ids.add(tool_id)
+            else:
+                cleaned_msg = {
+                    field: value
+                    for field, value in msg.items()
+                    if field != "tool_calls"
+                }
+                if cleaned_msg.get("content") is None:
+                    cleaned_msg["content"] = ""
+                sanitized.append(cleaned_msg)
+            continue
+        sanitized.append(msg)
+        idx += 1
+    return sanitized
+
+
 def _provider_trace_for_history(
     payload_messages: list[dict],
     start: int,
@@ -295,6 +357,10 @@ def _provider_trace_for_history(
         copied_final = copy.deepcopy(final_message)
         if not copied_final.get("role"):
             copied_final["role"] = "assistant"
+        if terminal_tool_result is None and "tool_calls" in copied_final:
+            copied_final.pop("tool_calls", None)
+            if copied_final.get("content") is None:
+                copied_final["content"] = ""
         trace.append(copied_final)
 
     if terminal_tool_result is not None:
@@ -303,19 +369,51 @@ def _provider_trace_for_history(
             for message in trace
             if message.get("role") == "tool" and message.get("tool_call_id")
         }
-        for message in trace:
-            if message.get("role") != "assistant":
-                continue
-            for tool_call in message.get("tool_calls") or []:
-                call_id = tool_call.get("id")
-                if call_id and call_id not in answered_ids:
-                    trace.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": terminal_tool_result,
-                    })
-                    answered_ids.add(call_id)
-    return trace
+        expanded: list[dict] = []
+        idx = 0
+        while idx < len(trace):
+            msg = trace[idx]
+            expanded.append(msg)
+            idx += 1
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                while idx < len(trace) and trace[idx].get("role") == "tool":
+                    expanded.append(trace[idx])
+                    idx += 1
+                for tool_call in msg.get("tool_calls") or []:
+                    if not isinstance(tool_call, dict):
+                        continue
+                    call_id = tool_call.get("id")
+                    if isinstance(call_id, str) and call_id and call_id not in answered_ids:
+                        expanded.append({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": terminal_tool_result,
+                        })
+                        answered_ids.add(call_id)
+        trace = expanded
+
+    return _sanitize_provider_trace(trace)
+
+
+async def _safe_send_error_reply(
+    update: Update,
+    text: str,
+    *,
+    mentioned: bool,
+) -> None:
+    """Send a best-effort user-facing error notice without raising into retry loops."""
+    if not mentioned:
+        return
+    message = getattr(update, "message", None)
+    if message is None:
+        return
+    try:
+        await message.reply_text(text)
+    except Exception as exc:
+        logger.warning(
+            "⚠️ [yellow]Не удалось отправить сообщение об ошибке в Telegram:[/] %s",
+            exc,
+        )
 
 
 def _multi_message_delay_seconds(
@@ -368,9 +466,7 @@ def _build_memory_relevance_query(history: list, user_name: str) -> str:
     )
 
 
-_memory_terms = memory_context._memory_terms
 _is_general_memory_recall = memory_context.is_general_recall
-_memory_fact_matches_query = memory_context._fact_matches_query
 
 
 def _approved_memory_recall_results(scope: str) -> dict:
@@ -569,7 +665,7 @@ async def _run_llm_turn(
                         max_chars=1200,
                         extract_plain_text=_extract_plain_text,
                     )
-                    mem_results = None
+                    approved_results = None
                     if len(all_approved) <= MEMORY_RETRIEVAL_DIRECT_LIMIT:
                         candidate_facts = [item.fact for item in all_approved]
                         results_count = len(candidate_facts)
@@ -612,14 +708,15 @@ async def _run_llm_turn(
                                 exc,
                                 key,
                             )
-                            if mem_results is not None:
-                                approved_results = _filter_approved_memory_results(mem_results, key)
-                            elif memory_store.memory:
-                                mem_results = await _search_mem0_with_retry(query, key=key)
-                                results_count = len(mem_results.get("results", []))
-                                approved_results = _filter_approved_memory_results(mem_results, key)
-                            else:
-                                approved_results = {"results": []}
+                            if approved_results is None:
+                                if memory_store.memory:
+                                    mem_results = await _search_mem0_with_retry(query, key=key)
+                                    results_count = len(mem_results.get("results", []))
+                                    approved_results = _filter_approved_memory_results(
+                                        mem_results, key
+                                    )
+                                else:
+                                    approved_results = {"results": []}
                             mem_text = _format_memory_block(
                                 approved_results,
                                 query=relevance_query,
@@ -691,7 +788,6 @@ async def _run_llm_turn(
         runtime = completion_transport.CompletionRuntime(
             update=update,
             context=context,
-            mentioned=mentioned,
             api_url=CHAT_API_URL,
             streaming_enabled=STREAMING_ENABLED,
             update_interval_seconds=STREAM_UPDATE_INTERVAL_SECONDS,
@@ -746,6 +842,7 @@ async def _run_llm_turn(
         provider_message: dict | None = None,
         provider_messages: list[dict] | None = None,
         delivered_messages: list[DeliveredMessage] | None = None,
+        sent_mid: int | None = None,
     ):
         return await assistant_turn.save_assistant_turn(
             text,
@@ -755,10 +852,8 @@ async def _run_llm_turn(
             provider_message=provider_message,
             provider_messages=provider_messages,
             delivered_messages=delivered_messages,
+            sent_mid=sent_mid,
         )
-
-    async def _remember_bot_mid(entry, sent_mid):
-        await assistant_turn.remember_bot_message_id(entry, sent_mid, key=key)
 
     def _target_identity(target_mid: int | None) -> tuple[int | None, str | None]:
         if target_mid is not None:
@@ -799,12 +894,15 @@ async def _run_llm_turn(
         )
 
     async def _alert(category: str, message: str, error: BaseException | None = None) -> None:
-        await alerts.notify_owner(
-            context.bot,
-            category=category,
-            message=f"chat={update.effective_chat.id}: {message}",
-            error=error,
-        )
+        try:
+            await alerts.notify_owner(
+                context.bot,
+                category=category,
+                message=f"chat={update.effective_chat.id}: {message}",
+                error=error,
+            )
+        except Exception as exc:
+            logger.warning("⚠️ [yellow]Не удалось отправить алерт владельцу:[/] %s", exc)
 
     # Everything appended after this boundary is the provider-only side of the
     # current turn (assistant tool calls, tool results, final raw assistant). It is
@@ -851,8 +949,10 @@ async def _run_llm_turn(
                         "LLM bad request",
                         "API вернул 400; история чата сохранена",
                     )
-                    await update.message.reply_text(
-                        "⚠️ API отклонил запрос. История сохранена; попробуйте ещё раз."
+                    await _safe_send_error_reply(
+                        update,
+                        "⚠️ API отклонил запрос. История сохранена; попробуйте ещё раз.",
+                        mentioned=mentioned,
                     )
                     return TurnOutcome.FAILED
 
@@ -884,7 +984,11 @@ async def _run_llm_turn(
                             f"type={error_summary['error_type']} "
                             f"provider_code={error_summary['provider_code']}",
                         )
-                        await update.message.reply_text("❌ API временно перегружен. Попробуйте позже.")
+                        await _safe_send_error_reply(
+                            update,
+                            "❌ API временно перегружен. Попробуйте позже.",
+                            mentioned=mentioned,
+                        )
                         return TurnOutcome.FAILED
                     retry_after, delay_source = _rate_limit_retry_delay(response, api_failures)
                     logger.warning(
@@ -919,7 +1023,11 @@ async def _run_llm_turn(
                         "LLM API error",
                         f"исчерпаны повторы после HTTP {response.status_code}",
                     )
-                    await update.message.reply_text(f"❌ Ошибка API: {response.status_code}")
+                    await _safe_send_error_reply(
+                        update,
+                        f"❌ Ошибка API: {response.status_code}",
+                        mentioned=mentioned,
+                    )
                     return TurnOutcome.FAILED
 
                 data = response.json()
@@ -934,11 +1042,13 @@ async def _run_llm_turn(
                 message = choice.get("message")
                 if not isinstance(message, dict):
                     raise ValueError("API response message must be an object")
+                finish_reason = choice.get('finish_reason', '')
+                if str(finish_reason or '').lower() == 'error':
+                    raise RuntimeError("API завершил ответ с finish_reason='error'")
                 # Only a validated provider round refreshes the retry budget;
                 # malformed HTTP 200 responses must exhaust it like other failures.
                 # Tool rounds retain their independent MAX_TOOL_ROUNDS ceiling.
                 api_failures = 0
-                finish_reason = choice.get('finish_reason', '')
                 usage = data.get('usage', {})
                 llm_diagnostics.log_router_metadata(data, response.headers)
 
@@ -1010,21 +1120,23 @@ async def _run_llm_turn(
                         total_tokens=usage.get("total_tokens", 0),
                         cost_usd=total_cost,
                     )
-                if finish_reason == 'tool_calls' and message.get('tool_calls'):
+                if (
+                    finish_reason == 'tool_calls'
+                    and isinstance(message.get('tool_calls'), list)
+                    and message['tool_calls']
+                ):
                     tool_rounds += 1
                     if tool_rounds > MAX_TOOL_ROUNDS:
                         logger.error(f"❌ Превышен лимит tool-call раундов ({MAX_TOOL_ROUNDS})")
+                        await _delete_turn_status()
                         await _alert(
                             "LLM tool loop",
                             f"превышен лимит tool-call раундов ({MAX_TOOL_ROUNDS})",
                         )
-                        if turn.status_message:
-                            try:
-                                await turn.status_message.delete()
-                            except Exception:
-                                pass
-                        await update.message.reply_text(
-                            "❌ Не удалось завершить обработку инструментов. Попробуйте переформулировать запрос."
+                        await _safe_send_error_reply(
+                            update,
+                            "❌ Не удалось завершить обработку инструментов. Попробуйте переформулировать запрос.",
+                            mentioned=mentioned,
                         )
                         return TurnOutcome.FAILED
                     payload_messages.append(message)
@@ -1044,11 +1156,6 @@ async def _run_llm_turn(
                                 "tool_call_id": tool_call.get("id", ""),
                                 "content": f"Инструмент завершился ошибкой: {exc}",
                             })
-
-                    provider_tool_trace = _provider_trace_for_history(
-                        payload_messages,
-                        provider_turn_start,
-                    )
 
                     # reply_to_message терминальный и приоритетный: если модель его вызвала,
                     # отправляем выбранный ответ и завершаем — без ещё одного витка к API
@@ -1121,8 +1228,9 @@ async def _run_llm_turn(
                                 raise ReplyDeliveryError(
                                     "Telegram не подтвердил доставку ответа"
                                 ) from exc
-                            saved = await _save_assistant(
+                            await _save_assistant(
                                 reply_text,
+                                sent_mid=sent_mid,
                                 provider_messages=_provider_trace_for_history(
                                     payload_messages,
                                     provider_turn_start,
@@ -1131,7 +1239,6 @@ async def _run_llm_turn(
                                     ),
                                 ),
                             )
-                            await _remember_bot_mid(saved, sent_mid)
                             _record_reply(
                                 sent_mid,
                                 target_mid=reply_mid,
@@ -1161,11 +1268,7 @@ async def _run_llm_turn(
                                 logger.info("🤫 [dim]Промолчала (ambient, reply без текста)[/]")
                             else:
                                 logger.warning("⚠️ [yellow]reply_to_message без текста при прямом обращении[/]")
-                            if turn.status_message:
-                                try:
-                                    await turn.status_message.delete()
-                                except Exception:
-                                    pass
+                            await _delete_turn_status()
                         if reply_text or turn.reacted or turn.sticker_sent:
                             return TurnOutcome.DELIVERED
                         return TurnOutcome.FAILED if mentioned else TurnOutcome.SILENT
@@ -1199,7 +1302,7 @@ async def _run_llm_turn(
                                         _delivery_runtime(),
                                     )
                                 else:
-                                    await reply_delivery.delete_turn_status(turn)
+                                    await _delete_turn_status()
                                     receipts = []
                                 delivered = [item.text for item in receipts]
                                 sent_mid = receipts[0].message_id if receipts else None
@@ -1234,9 +1337,10 @@ async def _run_llm_turn(
                         if delivered:
                             # One history row: joined bubbles (prefix cache / summarizer).
                             history_text = "\n".join(delivered)
-                            saved = await _save_assistant(
+                            await _save_assistant(
                                 history_text,
                                 delivered_messages=receipts,
+                                sent_mid=sent_mid,
                                 provider_messages=_provider_trace_for_history(
                                     payload_messages,
                                     provider_turn_start,
@@ -1265,7 +1369,6 @@ async def _run_llm_turn(
                                     bubbles=len(receipts),
                                 )
                             else:
-                                await _remember_bot_mid(saved, sent_mid)
                                 _record_reply(
                                     sent_mid,
                                     target_mid=target_mid,
@@ -1292,6 +1395,10 @@ async def _run_llm_turn(
                     if turn.sticker_sent:
                         await _stop_chat_actions()
                         api_call_count[key] = api_call_count.get(key, 0) + 1
+                        provider_tool_trace = _provider_trace_for_history(
+                            payload_messages,
+                            provider_turn_start,
+                        )
                         await _save_assistant(
                             "",
                             provider_messages=provider_tool_trace,
@@ -1302,20 +1409,22 @@ async def _run_llm_turn(
                             mode="sticker",
                         )
                         logger.info("🎨 [dim]Ход завершён стикером (без доп. текста)[/]")
-                        if turn.status_message:
-                            try:
-                                await turn.status_message.delete()
-                            except Exception:
-                                pass
+                        await _delete_turn_status()
                         return TurnOutcome.DELIVERED
 
                     continue
 
-                reply = message.get('content', '')
+                final_message = _strip_unanswered_tool_calls(
+                    message,
+                    finish_reason=str(finish_reason or ""),
+                    key=key,
+                )
+                raw_reply = final_message.get('content')
+                reply = raw_reply if isinstance(raw_reply, str) else ''
                 provider_final_trace = _provider_trace_for_history(
                     payload_messages,
                     provider_turn_start,
-                    final_message=message,
+                    final_message=final_message,
                 )
                 
                 # В DEBUG показываем полный ответ модели
@@ -1333,7 +1442,7 @@ async def _run_llm_turn(
                         # Ограничилась реакцией/стикером — валидный ответ.
                         await _save_assistant(
                             "",
-                            provider_message=message,
+                            provider_message=final_message,
                             provider_messages=provider_final_trace,
                         )
                         if turn.sticker_sent:
@@ -1342,26 +1451,14 @@ async def _run_llm_turn(
                                 target_mid=update.message.message_id,
                                 mode="sticker",
                             )
-                        if turn.status_message:
-                            try:
-                                await turn.status_message.delete()
-                            except Exception:
-                                pass
+                        await _delete_turn_status()
                         return TurnOutcome.DELIVERED
                     if not mentioned:
                         logger.info(f"🤫 [dim]Промолчала (ambient)[/] (ключ={key})")
-                        if turn.status_message:
-                            try:
-                                await turn.status_message.delete()
-                            except Exception:
-                                pass
+                        await _delete_turn_status()
                         return TurnOutcome.SILENT
                     logger.warning(f"⚠️ [yellow]Пустой ответ при прямом обращении[/] (ключ={key})")
-                    if turn.status_message:
-                        try:
-                            await turn.status_message.delete()
-                        except Exception:
-                            pass
+                    await _delete_turn_status()
                     return TurnOutcome.FAILED
 
                 if finish_reason == 'length':
@@ -1421,12 +1518,12 @@ async def _run_llm_turn(
                     ) from exc
                 if delivered_bubbles is not None:
                     if delivered_bubbles:
-                        saved = await _save_assistant(
+                        await _save_assistant(
                             "\n".join(delivered_bubbles),
-                            provider_message=message,
+                            sent_mid=sent_mid,
+                            provider_message=final_message,
                             provider_messages=provider_final_trace,
                         )
-                        await _remember_bot_mid(saved, sent_mid)
                         _record_reply(
                             sent_mid,
                             target_mid=target_mid,
@@ -1437,17 +1534,17 @@ async def _run_llm_turn(
                     if turn.reactions_made or turn.stickers_made:
                         await _save_assistant(
                             "",
-                            provider_message=message,
+                            provider_message=final_message,
                             provider_messages=provider_final_trace,
                         )
                         return TurnOutcome.DELIVERED
                     return TurnOutcome.FAILED if mentioned else TurnOutcome.SILENT
-                saved = await _save_assistant(
+                await _save_assistant(
                     reply,
-                    provider_message=message,
+                    sent_mid=sent_mid,
+                    provider_message=final_message,
                     provider_messages=provider_final_trace,
                 )
-                await _remember_bot_mid(saved, sent_mid)
                 _record_reply(sent_mid, target_mid=target_mid, mode="text")
                 return TurnOutcome.DELIVERED
 
@@ -1463,7 +1560,11 @@ async def _run_llm_turn(
                     continue
                 await _delete_turn_status()
                 await _alert("LLM connection", "API недоступен после всех повторов")
-                await update.message.reply_text("❌ API недоступен!")
+                await _safe_send_error_reply(
+                    update,
+                    "❌ API недоступен!",
+                    mentioned=mentioned,
+                )
                 return TurnOutcome.FAILED
             except httpx.TimeoutException:
                 logger.error("❌ [bright_red]Таймаут запроса к API[/]")
@@ -1473,7 +1574,11 @@ async def _run_llm_turn(
                     continue
                 await _delete_turn_status()
                 await _alert("LLM timeout", "таймаут API после всех повторов")
-                await update.message.reply_text("❌ Таймаут.")
+                await _safe_send_error_reply(
+                    update,
+                    "❌ Таймаут.",
+                    mentioned=mentioned,
+                )
                 return TurnOutcome.FAILED
             except Exception as e:
                 logger.exception(f"❌ [bright_red]Ошибка в обработке запроса:[/] {e}")
@@ -1483,5 +1588,9 @@ async def _run_llm_turn(
                     continue
                 await _delete_turn_status()
                 await _alert("LLM failure", "обработка запроса завершилась ошибкой", e)
-                await update.message.reply_text("❌ Ошибка при обработке.")
+                await _safe_send_error_reply(
+                    update,
+                    "❌ Ошибка при обработке.",
+                    mentioned=mentioned,
+                )
                 return TurnOutcome.FAILED

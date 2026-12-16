@@ -5,6 +5,7 @@ import json
 import pytest
 
 from berangaria.chat import summarization
+from berangaria.chat.history_rendering import render_history_for_api
 
 
 @pytest.mark.parametrize("line", [
@@ -79,3 +80,42 @@ def test_summary_length_cap_preserves_short_text():
     bounded = summarization._bound_summary(long, 100)
     assert len(bounded) <= 100
     assert long.startswith(bounded)
+
+
+def test_summarize_history_sets_created_at_and_is_summary_flag(monkeypatch):
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, json, headers):
+            return summarization.httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Краткое резюме"}}]},
+                request=summarization.httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(summarization.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 1)
+    monkeypatch.setattr(summarization.time, "time", lambda: 1_750_000_000.0)
+
+    history = [
+        {"role": "user", "content": "[Message: старая тема]", "sid": 1},
+        {"role": "user", "content": "[Message: текущая тема]", "sid": 2},
+    ]
+    result = asyncio.run(summarization.summarize_history(history))
+
+    assert result[0]["role"] == "user"
+    assert result[0]["is_summary"] is True
+    assert result[0]["created_at"] == 1_750_000_000.0
+    assert result[0]["provider_sent"] is False
+    rendered = render_history_for_api(result)
+    assert rendered[0] == {
+        "role": "user",
+        "content": "[Previous conversation summary: Краткое резюме]",
+    }

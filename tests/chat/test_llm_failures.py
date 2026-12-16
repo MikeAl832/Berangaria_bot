@@ -1333,3 +1333,658 @@ def test_streamed_reasoning_details_are_echoed_after_search(monkeypatch, tmp_pat
     assert "reasoning_content" not in assistant
     assert any(message.get("role") == "tool" for message in continuation)
     assert payloads[1]["temperature"] == llm_client.GENERATION_PARAMS["temperature"]
+
+
+def _assert_valid_provider_trace(trace):
+    """Invariant: every assistant tool_call has an immediate matching role=tool result."""
+    idx = 0
+    while idx < len(trace):
+        msg = trace[idx]
+        assert msg.get("role") != "tool", f"orphan tool message at {idx}: {trace}"
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            calls = msg["tool_calls"]
+            assert isinstance(calls, list) and calls
+            call_ids = [call.get("id") for call in calls]
+            assert all(isinstance(cid, str) and cid for cid in call_ids)
+            idx += 1
+            answered = set()
+            while idx < len(trace) and trace[idx].get("role") == "tool":
+                answered.add(trace[idx].get("tool_call_id"))
+                idx += 1
+            assert set(call_ids) == answered, (
+                f"unanswered tool_calls {set(call_ids) - answered} in {trace}"
+            )
+            continue
+        assert "tool_calls" not in msg, f"empty/stray tool_calls on {msg}"
+        idx += 1
+
+
+def test_nonstreaming_finish_reason_error_retries_without_delivering_or_persisting(
+    monkeypatch, isolated_db,
+):
+    posts = []
+    sleeps = []
+    bad_response = _Response(200, {
+        "choices": [{
+            "finish_reason": "error",
+            "message": {
+                "role": "assistant",
+                "content": "обрезанный ответ",
+                "tool_calls": [{
+                    "id": "call_cut",
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": '{"query":'},
+                }],
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(llm_client, "MAX_API_RETRIES", 2)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", _record_transport_retry_sleeps(sleeps))
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [bad_response]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+    update = _Update()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert len(posts) == 2
+    assert sleeps == [1]
+    assert [m for m in bot.messages if m["chat_id"] == update.effective_chat.id] == []
+    assert len(update.message.replies) == 1
+    assert [entry["role"] for entry in history] == ["user"]
+
+
+def test_sse_finish_reason_error_falls_back_without_delivering_truncated_text(
+    monkeypatch, isolated_db,
+):
+    """SSE finish_reason='error' must trigger non-streaming fallback, not deliver partial text."""
+    stream_lines = [
+        'data: {"id":"gen-sse-err","choices":[{"delta":{"content":"обрезанный"}}]}',
+        'data: {"id":"gen-sse-err","choices":[{"delta":{},"finish_reason":"error"}]}',
+        "data: [DONE]",
+    ]
+    post_calls = []
+
+    class _StreamResp:
+        status_code = 200
+
+        def __init__(self):
+            self.headers = {}
+
+        async def aiter_lines(self):
+            for line in stream_lines:
+                yield line
+
+    class _StreamCtx:
+        async def __aenter__(self):
+            return _StreamResp()
+
+        async def __aexit__(self, *args):
+            return None
+
+    class _FallbackClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def stream(self, *args, **kwargs):
+            return _StreamCtx()
+
+        async def post(self, *args, **kwargs):
+            post_calls.append(kwargs.get("json"))
+            return _Response(200, {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "полный ответ"},
+                }],
+                "usage": {},
+            })
+
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", _FallbackClient)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", True)
+    monkeypatch.setattr(llm_client, "STREAM_UPDATE_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(llm_client, "STREAM_PREVIEW_MIN_CHARS", 1)
+    monkeypatch.setattr(memory_store, "memory", None)
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(post_calls) == 1
+    chat_messages = [m["text"] for m in bot.messages if m["chat_id"] == 100]
+    assert chat_messages == ["полный ответ"]
+    assert history[-1]["content"] == "полный ответ"
+
+
+def test_length_truncated_tool_call_with_text_strips_unanswered_tool_calls(
+    monkeypatch, isolated_db,
+):
+    posts = []
+    response = _Response(200, {
+        "choices": [{
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": "Часть ответа",
+                "tool_calls": [{
+                    "id": "call_cut",
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": '{"query":'},
+                }],
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [response]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(bot.messages) == 1
+    assert "Часть ответа" in bot.messages[0]["text"]
+    trace = history[-1]["provider_messages"]
+    _assert_valid_provider_trace(trace)
+    assert trace == [{"role": "assistant", "content": "Часть ответа"}]
+    rendered = llm_client._render_history_for_api(history)
+    assert all("tool_calls" not in msg for msg in rendered)
+
+    state.histories.clear()
+    state.load_all_histories()
+    _assert_valid_provider_trace(state.histories[key][-1]["provider_messages"])
+
+
+def test_length_truncated_tool_call_after_reaction_never_persists_unanswered_tool_calls(
+    monkeypatch, isolated_db,
+):
+    posts = []
+    responses = [
+        _tool_call_response("react_to_message", '{"emoji": "\\ud83d\\udd25"}'),
+        _Response(200, {
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_cut",
+                        "type": "function",
+                        "function": {"name": "reply_to_message", "arguments": '{"text":'},
+                    }],
+                },
+            }],
+            "usage": {},
+        }),
+    ]
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_ReactingBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    trace = history[-1]["provider_messages"]
+    _assert_valid_provider_trace(trace)
+    assert [msg["role"] for msg in trace] == ["assistant", "tool", "assistant"]
+    assert trace[0]["tool_calls"][0]["id"] == "call_1"
+    assert trace[1]["tool_call_id"] == "call_1"
+    assert trace[2] == {"role": "assistant", "content": ""}
+
+
+def test_length_truncated_tool_call_without_text_or_actions_does_not_poison_history(
+    monkeypatch, isolated_db,
+):
+    posts = []
+    response = _Response(200, {
+        "choices": [{
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_cut",
+                    "type": "function",
+                    "function": {"name": "reply_to_message", "arguments": '{"text":'},
+                }],
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [response]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(bot), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert bot.messages == []
+    assert [entry["role"] for entry in history] == ["user"]
+
+
+def test_provider_trace_sanitizer_guarantees_no_unanswered_tool_calls():
+    payload = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_ok", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "call_missing", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                {"id": "", "type": "function", "function": {"name": "c", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_ok", "content": "ok"},
+        {"role": "tool", "tool_call_id": "call_orphan", "content": "orphan"},
+    ]
+    final_message = {
+        "role": "assistant",
+        "content": "финал",
+        "tool_calls": [{"id": "call_trailing", "type": "function", "function": {"name": "d", "arguments": "{"}}],
+    }
+
+    trace = llm_client._provider_trace_for_history(
+        payload,
+        0,
+        final_message=final_message,
+    )
+
+    _assert_valid_provider_trace(trace)
+    assert [msg["role"] for msg in trace] == ["assistant", "tool", "assistant"]
+    assert [c["id"] for c in trace[0]["tool_calls"]] == ["call_ok"]
+    assert trace[1]["tool_call_id"] == "call_ok"
+    assert trace[2] == {"role": "assistant", "content": "финал"}
+
+
+class _BadRequestReplyMessage(_Message):
+    async def reply_text(self, text, **kwargs):
+        self.replies.append(text)
+        raise BadRequest("Message to be replied not found")
+
+
+def test_max_tool_rounds_with_bad_request_error_reply_terminates_without_loop(
+    monkeypatch, isolated_db,
+):
+    posts = []
+    sleeps = []
+    sent_alerts = []
+
+    async def fake_notify_owner(bot, *, category, message, error=None):
+        sent_alerts.append({"category": category, "message": message})
+        return True
+
+    # Unknown tool executes without calling update.message.reply_text,
+    # leaving only the MAX_TOOL_ROUNDS error reply to hit BadRequest.
+    loop_response = _tool_call_response("unknown_tool", "{}")
+    monkeypatch.setattr(llm_client, "MAX_TOOL_ROUNDS", 2)
+    monkeypatch.setattr(llm_client, "MAX_API_RETRIES", 3)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", _record_transport_retry_sleeps(sleeps))
+    monkeypatch.setattr(llm_client.alerts, "notify_owner", fake_notify_owner)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx, "AsyncClient", _sequenced_client(posts, [loop_response]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    update = _Update()
+    update.message = _BadRequestReplyMessage()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert len(posts) == 3  # MAX_TOOL_ROUNDS + 1, no retry loop
+    assert sleeps == []
+    assert [a["category"] for a in sent_alerts] == ["LLM tool loop"]
+    assert len(update.message.replies) == 1
+
+
+def test_http_400_with_bad_request_error_reply_does_not_retry(monkeypatch, isolated_db):
+    posts = []
+    sleeps = []
+    sent_alerts = []
+
+    async def fake_notify_owner(bot, *, category, message, error=None):
+        sent_alerts.append({"category": category, "message": message})
+        return True
+
+    monkeypatch.setattr(llm_client, "MAX_API_RETRIES", 3)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", _record_transport_retry_sleeps(sleeps))
+    monkeypatch.setattr(llm_client.alerts, "notify_owner", fake_notify_owner)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(posts, [_Response(400, text="bad request")]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    update = _Update()
+    update.message = _BadRequestReplyMessage()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert len(posts) == 1
+    assert sleeps == []
+    assert [a["category"] for a in sent_alerts] == ["LLM bad request"]
+    assert len(update.message.replies) == 1
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_alert"),
+    [(429, "LLM rate limit"), (500, "LLM API error")],
+)
+def test_exhausted_http_errors_with_bad_request_reply_do_not_double_alert(
+    monkeypatch, isolated_db, status_code, expected_alert,
+):
+    posts = []
+    sleeps = []
+    sent_alerts = []
+
+    async def fake_notify_owner(bot, *, category, message, error=None):
+        sent_alerts.append({"category": category, "message": message})
+        return True
+
+    monkeypatch.setattr(llm_client, "MAX_API_RETRIES", 2)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", _record_transport_retry_sleeps(sleeps))
+    monkeypatch.setattr(llm_client.alerts, "notify_owner", fake_notify_owner)
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(posts, [_Response(status_code)]),
+    )
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: привет]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    update = _Update()
+    update.message = _BadRequestReplyMessage()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert len(posts) == 2
+    assert [a["category"] for a in sent_alerts] == [expected_alert]
+    assert len(update.message.replies) == 1
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["400", "429", "500", "timeout", "connect", "max_tool_rounds", "generic"],
+)
+def test_unmentioned_group_failures_do_not_spam_group_chat(
+    monkeypatch, isolated_db, failure_mode,
+):
+    posts = []
+    sleeps = []
+
+    class _RaisingClient:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def __call__(self, *args, **kwargs):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, *args, **kwargs):
+            posts.append(kwargs.get("json"))
+            raise self.exc
+
+    if failure_mode == "400":
+        client_factory = _sequenced_client(posts, [_Response(400, text="bad")])
+    elif failure_mode == "429":
+        client_factory = _sequenced_client(posts, [_Response(429)])
+    elif failure_mode == "500":
+        client_factory = _sequenced_client(posts, [_Response(500)])
+    elif failure_mode == "timeout":
+        client_factory = _RaisingClient(llm_client.httpx.ReadTimeout("timed out"))
+    elif failure_mode == "connect":
+        client_factory = _RaisingClient(llm_client.httpx.ConnectError("refused"))
+    elif failure_mode == "max_tool_rounds":
+        client_factory = _sequenced_client(
+            posts, [_tool_call_response("unknown_tool", "{}")]
+        )
+    else:
+        client_factory = _RaisingClient(RuntimeError("boom"))
+
+    monkeypatch.setattr(llm_client, "MAX_API_RETRIES", 2)
+    monkeypatch.setattr(llm_client, "MAX_TOOL_ROUNDS", 1)
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", _record_transport_retry_sleeps(sleeps))
+    monkeypatch.setattr(memory_store, "memory", None)
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", client_factory)
+    key = "group_-100"
+    history = [{"role": "user", "content": "[Message: фоновый чат]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+    update = _Update()
+    update.effective_chat.type = "supergroup"
+    bot = _SuccessfulBot()
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        update, _Context(bot), key, history, "Миша", 1, False,
+    ))
+
+    assert outcome is TurnOutcome.FAILED
+    assert update.message.replies == []
+    assert [m for m in bot.messages if m["chat_id"] == update.effective_chat.id] == []
+
+
+def test_text_reply_persists_assistant_and_mid_in_single_save(monkeypatch, isolated_db):
+    from berangaria.chat import assistant_turn
+
+    save_calls = []
+    real_save = assistant_turn.save_history
+
+    def counting_save(save_key):
+        save_calls.append(save_key)
+        return real_save(save_key)
+
+    response = _Response(200, {
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "одна запись",
+                "reasoning_content": "мысль",
+            },
+        }],
+        "usage": {},
+    })
+    monkeypatch.setattr(assistant_turn, "save_history", counting_save)
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", _client_returning(response))
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    key = "private_1"
+    history = [{
+        "role": "user",
+        "content": "[Message: привет]",
+        "sid": 1,
+        "mid": 10,
+        "provider_sent": True,
+    }]
+    state.histories[key] = history
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert save_calls == [key]
+    assert history[-1]["mid"] == 99
+    assert history[-1]["reasoning_content"] == "мысль"
+
+
+def test_non_sticker_tool_round_does_not_build_provider_trace_eagerly(monkeypatch, isolated_db):
+    from berangaria.tools import dispatch as tool_handlers
+
+    trace_calls = []
+    real_trace = llm_client._provider_trace_for_history
+
+    def counting_trace(*args, **kwargs):
+        trace_calls.append(kwargs)
+        return real_trace(*args, **kwargs)
+
+    monkeypatch.setattr(llm_client, "_provider_trace_for_history", counting_trace)
+    monkeypatch.setattr(
+        tool_handlers,
+        "web_search",
+        lambda query, max_results=5, timelimit=None, region="ru-ru": "1. факт",
+    )
+    posts = []
+    responses = [
+        _tool_call_response("web_search", '{"query": "тест"}'),
+        _Response(200, {
+            "choices": [{"finish_reason": "stop", "message": {"content": "ответ"}}],
+            "usage": {},
+        }),
+    ]
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", _sequenced_client(posts, responses))
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    monkeypatch.setattr(memory_store, "memory", None)
+    key = "private_1"
+    history = [{"role": "user", "content": "[Message: тест]", "sid": 1, "mid": 10}]
+    state.histories[key] = history
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 1, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert len(trace_calls) == 1
+    assert trace_calls[0].get("final_message") is not None
+
+
+def test_memory_rerank_fallback_reuses_filtered_mem0_results(monkeypatch, isolated_db):
+    from berangaria.core.decisions import DecisionTransientError
+
+    filter_calls = 0
+    real_filter = llm_client._filter_approved_memory_results
+
+    def counting_filter(mem_results, scope):
+        nonlocal filter_calls
+        filter_calls += 1
+        return real_filter(mem_results, scope)
+
+    class _FakeMem0:
+        def search(self, query, *, filters, limit):
+            return {
+                "results": [
+                    {"id": "m1", "memory": "Миша использует редактор Helix", "score": 0.9},
+                    {"id": "m2", "memory": "Миша любит зелёный чай", "score": 0.85},
+                ]
+            }
+
+    async def failing_rerank(**kwargs):
+        raise DecisionTransientError("timeout")
+
+    key = "private_42"
+    for idx, (fact_key, fact) in enumerate(
+        [
+            ("software.editor", "Миша использует редактор Helix"),
+            ("food.drink", "Миша любит зелёный чай"),
+        ],
+        start=1,
+    ):
+        state.upsert_memory_fact(
+            scope=key,
+            subject_id="42",
+            fact_key=fact_key,
+            fact=fact,
+            source_id=idx,
+            source_quote=fact,
+            source_message_id=idx,
+            source_created_at=1_725_000_000.0 + idx,
+            mem0_id=f"m{idx}",
+        )
+
+    monkeypatch.setattr(llm_client, "MEMORY_RETRIEVAL_RERANK_ENABLED", True)
+    monkeypatch.setattr(llm_client, "MEMORY_RETRIEVAL_DIRECT_LIMIT", 1)
+    monkeypatch.setattr(llm_client, "_filter_approved_memory_results", counting_filter)
+    monkeypatch.setattr(
+        llm_client.memory_context, "rerank_facts_with_decisions", failing_rerank
+    )
+    monkeypatch.setattr(memory_store, "memory", _FakeMem0())
+    monkeypatch.setattr(llm_client, "STREAMING_ENABLED", False)
+    posts = []
+    monkeypatch.setattr(
+        llm_client.httpx,
+        "AsyncClient",
+        _sequenced_client(
+            posts,
+            [_Response(200, {"choices": [{"finish_reason": "stop", "message": {"content": "ок"}}]})],
+        ),
+    )
+    history = [{
+        "role": "user",
+        "content": "[User: Миша] [Message: какой редактор Helix я использую]",
+        "sid": 1,
+        "mid": 10,
+        "author_name": "Миша",
+    }]
+    state.histories[key] = history
+
+    outcome = asyncio.run(llm_client.send_llm_request(
+        _Update(), _Context(_SuccessfulBot()), key, history, "Миша", 42, True,
+    ))
+
+    assert outcome is TurnOutcome.DELIVERED
+    assert filter_calls == 1
+    assert "Миша использует редактор Helix" in posts[0]["messages"][-1]["content"]

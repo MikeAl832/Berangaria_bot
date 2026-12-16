@@ -6,7 +6,6 @@ existing public handler functions and test seams.
 """
 
 import asyncio
-import base64
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -109,13 +108,12 @@ async def process_photo_album(data: dict, runtime: MediaRuntime) -> None:
                 media_images.append({"id": uid, "mime": mime})
                 continue
             try:
-                image_bytes, mime = await runtime.download_media_as_base64(
+                b64_data, mime = await runtime.download_media_as_base64(
                     item["file_id"],
                     context,
-                    return_bytes=True,
+                    return_bytes=False,
                     file_size=item.get("file_size"),
                 )
-                b64_data = base64.b64encode(image_bytes).decode("utf-8")
                 state.cache_media_image(uid, b64_data, mime)
                 media_images.append({"id": uid, "mime": mime})
             except Exception as error:

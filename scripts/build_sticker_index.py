@@ -30,12 +30,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 
-def load_records(path):
-    from berangaria.stickers.store import load_sticker_records
-
-    return load_sticker_records(path)
-
-
 def main():
     ap = argparse.ArgumentParser(description="Sync stickers to Qdrant (missing only, unless --recreate)")
     ap.add_argument(
@@ -60,6 +54,7 @@ def main():
         collection_count,
         ensure_collection,
         get_client,
+        load_sticker_records,
         missing_records,
         sticker_text,
         upsert_stickers,
@@ -69,7 +64,7 @@ def main():
         print(f"❌ Файл не найден: {args.input}")
         sys.exit(1)
 
-    records = load_records(args.input)
+    records = load_sticker_records(args.input)
     client = get_client()
 
     if args.recreate and not args.dry_run:

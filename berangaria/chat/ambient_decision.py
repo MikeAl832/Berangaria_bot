@@ -7,7 +7,11 @@ import random
 import time
 from dataclasses import dataclass
 
-from berangaria.chat.history_rendering import extract_plain_text
+from berangaria.chat.history_rendering import (
+    extract_plain_text,
+    filter_recent_chat_entries,
+    is_summary_entry,
+)
 from berangaria.config import (
     FULL_DEBUG_LOGS,
     RANDOM_REPLY_COOLDOWN,
@@ -30,6 +34,7 @@ from berangaria.core.decisions import (
 from berangaria.core.utils import calculate_random_reply_probability
 
 logger = logging.getLogger(__name__)
+_FOLLOWUP_MIN_HOOK = 0.35
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,39 @@ def _last_line_preview(context_text: str, max_chars: int = 90) -> str:
     return ""
 
 
+def _log_ambient_decision(
+    mode: str,
+    *,
+    base_chance: float,
+    adjusted_chance: float | None = None,
+    scores: AmbientDecisionScores,
+    reason: str,
+    selected: bool,
+    chat_id: int,
+    context_text: str,
+) -> None:
+    fmt = "🎲 Ambient[%s]: base=%.2f%%"
+    args: list[object] = [mode, base_chance]
+    if adjusted_chance is not None:
+        fmt += " adj=%.2f%%"
+        args.append(adjusted_chance)
+    fmt += " stay_out=%.2f hook=%.2f followup=%.2f reason=%s selected=%s chat=%s"
+    args.extend(
+        (
+            scores.stay_out,
+            scores.good_hook,
+            scores.implicit_followup,
+            reason,
+            selected,
+            chat_id,
+        )
+    )
+    if FULL_DEBUG_LOGS:
+        fmt += " msg=%r"
+        args.append(_last_line_preview(context_text))
+    logger.debug(fmt, *args)
+
+
 def build_ambient_context(
     history: list[dict],
     *,
@@ -65,19 +103,12 @@ def build_ambient_context(
     max_age_seconds: float | None = None,
 ) -> tuple[str, bool]:
     """Build a compact plain-text group tail and detect recent assistant presence."""
-    chat_entries = [
-        entry
-        for entry in (history or [])
-        if entry.get("role") in {"user", "assistant"}
-    ]
-    if chat_entries and current_created_at is not None and max_age_seconds and max_age_seconds > 0:
-        fresh_preceding: list[dict] = []
-        for entry in chat_entries[:-1]:
-            entry_ts = entry.get("created_at")
-            if isinstance(entry_ts, (int, float)) and current_created_at - float(entry_ts) > max_age_seconds:
-                continue
-            fresh_preceding.append(entry)
-        chat_entries = [*fresh_preceding, chat_entries[-1]]
+    chat_entries = filter_recent_chat_entries(
+        history,
+        current_created_at=current_created_at,
+        max_age_seconds=max_age_seconds,
+        keep_last=True,
+    )
 
     recent_assistant_present = any(
         entry.get("role") == "assistant"
@@ -144,6 +175,7 @@ def compute_modulated_chance(
         presence_active
         and recent_assistant_present
         and scores.implicit_followup >= followup_threshold
+        and scores.good_hook >= _FOLLOWUP_MIN_HOOK
     )
     if scores.stay_out >= stay_out_threshold and not is_followup:
         return 0.0, "stay_out"
@@ -277,8 +309,11 @@ async def decide_ambient_reply(
         return AmbientDecisionOutcome(False, "cooldown", 0.0, 0.0)
 
     presence_age = state.get_bot_presence_age(chat_id, now=current_time)
+    activity_history = [
+        entry for entry in previous_history if not is_summary_entry(entry)
+    ]
     probability = calculate_random_reply_probability(
-        previous_history,
+        activity_history,
         current_created_at=current_created_at,
         base_chance=raw_base,
         presence_age_seconds=presence_age,
@@ -328,38 +363,23 @@ async def decide_ambient_reply(
             presence_active
             and recent_assistant_present
             and scores.implicit_followup >= RANDOM_REPLY_DECISION_FOLLOWUP_THRESHOLD
+            and scores.good_hook >= _FOLLOWUP_MIN_HOOK
         )
         if scores.stay_out >= RANDOM_REPLY_DECISION_STAY_OUT_THRESHOLD and not is_followup:
             gate_selected, gate_reason, gate_adj = False, "stay_out", 0.0
-        elif scores.good_hook < 0.35 and not is_followup:
+        elif scores.good_hook < _FOLLOWUP_MIN_HOOK:
             gate_selected, gate_reason, gate_adj = False, "weak_hook", 0.0
         else:
             gate_selected, gate_reason, gate_adj = True, "gate_allow", probability.chance
-        if FULL_DEBUG_LOGS:
-            logger.debug(
-                "🎲 Ambient[gate]: base=%.2f%% stay_out=%.2f hook=%.2f "
-                "followup=%.2f reason=%s selected=%s chat=%s msg=%r",
-                probability.chance,
-                scores.stay_out,
-                scores.good_hook,
-                scores.implicit_followup,
-                gate_reason,
-                gate_selected,
-                chat_id,
-                _last_line_preview(context_text),
-            )
-        else:
-            logger.debug(
-                "🎲 Ambient[gate]: base=%.2f%% stay_out=%.2f hook=%.2f "
-                "followup=%.2f reason=%s selected=%s chat=%s",
-                probability.chance,
-                scores.stay_out,
-                scores.good_hook,
-                scores.implicit_followup,
-                gate_reason,
-                gate_selected,
-                chat_id,
-            )
+        _log_ambient_decision(
+            "gate",
+            base_chance=probability.chance,
+            scores=scores,
+            reason=gate_reason,
+            selected=gate_selected,
+            chat_id=chat_id,
+            context_text=context_text,
+        )
         return AmbientDecisionOutcome(
             gate_selected, gate_reason, probability.chance, gate_adj, scores
         )
@@ -414,33 +434,16 @@ async def decide_ambient_reply(
         followup_threshold=RANDOM_REPLY_DECISION_FOLLOWUP_THRESHOLD,
     )
     selected = random.random() * 100 < adjusted  # nosec B311
-    if FULL_DEBUG_LOGS:
-        logger.debug(
-            "🎲 Ambient[modulate]: base=%.2f%% adj=%.2f%% stay_out=%.2f hook=%.2f "
-            "followup=%.2f reason=%s selected=%s chat=%s msg=%r",
-            probability.chance,
-            adjusted,
-            scores.stay_out,
-            scores.good_hook,
-            scores.implicit_followup,
-            reason,
-            selected,
-            chat_id,
-            _last_line_preview(context_text),
-        )
-    else:
-        logger.debug(
-            "🎲 Ambient[modulate]: base=%.2f%% adj=%.2f%% stay_out=%.2f hook=%.2f "
-            "followup=%.2f reason=%s selected=%s chat=%s",
-            probability.chance,
-            adjusted,
-            scores.stay_out,
-            scores.good_hook,
-            scores.implicit_followup,
-            reason,
-            selected,
-            chat_id,
-        )
+    _log_ambient_decision(
+        "modulate",
+        base_chance=probability.chance,
+        adjusted_chance=adjusted,
+        scores=scores,
+        reason=reason,
+        selected=selected,
+        chat_id=chat_id,
+        context_text=context_text,
+    )
     return AmbientDecisionOutcome(
         selected, reason, probability.chance, adjusted, scores
     )

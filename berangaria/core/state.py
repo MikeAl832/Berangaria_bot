@@ -5,9 +5,10 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, TypeAlias
@@ -37,6 +38,8 @@ bot_presence_started_at: dict[int, float] = {}
 
 DEFAULT_RANDOM_REPLY_CHANCE = 10
 MEMORY_SOURCE_MAX_ATTEMPTS = 5
+MEMORY_RETRY_BASE_DELAY_SECONDS = 15.0
+MEMORY_RETRY_MAX_DELAY_SECONDS = 300.0
 _MEMORY_SCOPE_RE = re.compile(r"^(?:private|group)_-?\d+$")
 
 
@@ -67,6 +70,8 @@ class MemorySourceRecord:
     attempts: int
     last_error: str | None
     context_text: str = ""
+    next_attempt_at: float = 0.0
+    needs_reconcile: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,30 +269,96 @@ def touch_activity(key: str):
     """Обновляет время последней активности для чата."""
     last_activity[key] = time.time()
 
-def cleanup_old_chats(max_age_hours: int = 72) -> int:
+def _has_pending_buffer(key: str) -> bool:
+    """True, если у чата есть невыгруженный debounce- или album-буфер."""
+    if key.startswith("group_"):
+        chat_id_str = key[len("group_"):]
+        if not chat_id_str:
+            return False
+        prefix = f"{chat_id_str}_"
+        if any(buffer_key.startswith(prefix) for buffer_key in message_buffer):
+            return True
+        media_handlers = sys.modules.get("berangaria.chat.media_handlers")
+        album_buf = getattr(media_handlers, "album_buffer", None) if media_handlers else None
+        return bool(album_buf and any(album_key.startswith(prefix) for album_key in album_buf))
+
+    if key.startswith("private_"):
+        user_id_str = key[len("private_"):]
+        if not user_id_str:
+            return False
+        exact = f"{user_id_str}_{user_id_str}"
+        if exact in message_buffer:
+            return True
+        album_prefix = f"{exact}_"
+        media_handlers = sys.modules.get("berangaria.chat.media_handlers")
+        album_buf = getattr(media_handlers, "album_buffer", None) if media_handlers else None
+        return bool(
+            album_buf and any(album_key.startswith(album_prefix) for album_key in album_buf)
+        )
+
+    return False
+
+
+async def cleanup_old_chats(max_age_hours: int = 72) -> int:
     """
     Удаляет данные чатов, неактивных более max_age_hours часов.
     Предотвращает утечку памяти для редко используемых чатов.
+
+    Соблюдает инварианты блокировок и персистентности: берёт turn-lock, затем
+    history-lock, перепроверяет активность и буферы после захвата, сначала
+    удаляет запись из SQLite и чистит RAM только при подтверждённом удалении.
+    Объекты блокировок не удаляются, чтобы исключить split-lock гонку.
     """
     current_time = time.time()
     max_age_seconds = max_age_hours * 3600
-    keys_to_remove = []
+    candidate_keys = [
+        key
+        for key, last_time in list(last_activity.items())
+        if current_time - last_time > max_age_seconds
+    ]
 
-    for key, last_time in list(last_activity.items()):
-        turn_lock = _turn_locks.get(key)
-        if current_time - last_time > max_age_seconds and not (turn_lock and turn_lock.locked()):
-            keys_to_remove.append(key)
+    removed = 0
+    for key in candidate_keys:
+        existing_turn_lock = _turn_locks.get(key)
+        existing_history_lock = _history_locks.get(key)
+        if (existing_turn_lock is not None and existing_turn_lock.locked()) or (
+            existing_history_lock is not None and existing_history_lock.locked()
+        ):
+            continue
+        if _has_pending_buffer(key):
+            continue
 
-    for key in keys_to_remove:
-        histories.pop(key, None)
-        chat_tokens.pop(key, None)
-        api_call_count.pop(key, None)
-        last_activity.pop(key, None)
-        _history_locks.pop(key, None)  # Очищаем блокировки
-        _turn_locks.pop(key, None)
-        delete_history(key)            # Удаляем и из БД
+        turn_lock = get_turn_lock(key)
+        async with turn_lock:
+            if _has_pending_buffer(key):
+                continue
+            history_lock = get_history_lock(key)
+            if history_lock.locked():
+                continue
+            async with history_lock:
+                last_time = last_activity.get(key)
+                if last_time is None or time.time() - last_time <= max_age_seconds:
+                    continue
+                if _has_pending_buffer(key):
+                    continue
+                if not delete_history(key):
+                    continue
+                histories.pop(key, None)
+                chat_tokens.pop(key, None)
+                api_call_count.pop(key, None)
+                last_activity.pop(key, None)
+                if key.startswith("group_"):
+                    try:
+                        group_chat_id = int(key[len("group_"):])
+                    except ValueError:
+                        group_chat_id = None
+                    if group_chat_id is not None:
+                        random_reply_cooldown.pop(group_chat_id, None)
+                        group_activity_versions.pop(group_chat_id, None)
+                        bot_presence_started_at.pop(group_chat_id, None)
+                removed += 1
 
-    return len(keys_to_remove)
+    return removed
 
 
 # ========================================
@@ -348,6 +419,8 @@ def init_db() -> None:
             "status TEXT NOT NULL DEFAULT 'pending', "
             "attempts INTEGER NOT NULL DEFAULT 0, "
             "last_error TEXT, "
+            "next_attempt_at REAL NOT NULL DEFAULT 0, "
+            "needs_reconcile INTEGER NOT NULL DEFAULT 0, "
             "queued_at REAL NOT NULL, "
             "updated_at REAL NOT NULL)"
         )
@@ -359,6 +432,16 @@ def init_db() -> None:
             _db_execute(
                 "ALTER TABLE memory_sources "
                 "ADD COLUMN context_text TEXT NOT NULL DEFAULT ''"
+            )
+        if "next_attempt_at" not in _source_cols:
+            _db_execute(
+                "ALTER TABLE memory_sources "
+                "ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0"
+            )
+        if "needs_reconcile" not in _source_cols:
+            _db_execute(
+                "ALTER TABLE memory_sources "
+                "ADD COLUMN needs_reconcile INTEGER NOT NULL DEFAULT 0"
             )
         _db_execute(
             "CREATE INDEX IF NOT EXISTS idx_memory_sources_status "
@@ -403,7 +486,8 @@ def init_db() -> None:
             "updated_at REAL NOT NULL)"
         )
         _db_execute(
-            "UPDATE memory_sources SET status='pending', updated_at=? "
+            "UPDATE memory_sources SET status='pending', needs_reconcile=1, "
+            "next_attempt_at=0, updated_at=? "
             "WHERE status='processing'",
             (time.time(),),
         )
@@ -632,6 +716,19 @@ def _memory_source_from_row(row: tuple[Any, ...]) -> MemorySourceRecord:
         attempts=int(row[8]),
         last_error=row[9],
         context_text=str(row[10]) if len(row) > 10 and row[10] is not None else "",
+        next_attempt_at=float(row[11]) if len(row) > 11 and row[11] is not None else 0.0,
+        needs_reconcile=bool(row[12]) if len(row) > 12 and row[12] is not None else False,
+    )
+
+
+def compute_memory_retry_delay(attempts: int) -> float:
+    """Возвращает экспоненциальный backoff (секунды) для повторной попытки."""
+    if MEMORY_RETRY_BASE_DELAY_SECONDS <= 0 or MEMORY_RETRY_MAX_DELAY_SECONDS <= 0:
+        return 0.0
+    exponent = min(max(int(attempts) - 1, 0), 20)
+    return min(
+        float(MEMORY_RETRY_MAX_DELAY_SECONDS),
+        float(MEMORY_RETRY_BASE_DELAY_SECONDS) * (2**exponent),
     )
 
 
@@ -639,7 +736,8 @@ def list_memory_sources(status: str | None = None) -> list[MemorySourceRecord]:
     """Возвращает сообщения очереди в исходном порядке."""
     query = (
         "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
-        "status, attempts, last_error, context_text FROM memory_sources"
+        "status, attempts, last_error, context_text, next_attempt_at, needs_reconcile "
+        "FROM memory_sources"
     )
     params: tuple[Any, ...] = ()
     if status is not None:
@@ -650,32 +748,67 @@ def list_memory_sources(status: str | None = None) -> list[MemorySourceRecord]:
     return [_memory_source_from_row(row) for row in rows]
 
 
-def claim_memory_sources(limit: int) -> list[MemorySourceRecord]:
+def claim_memory_sources(
+    limit: int,
+    *,
+    exclude_scopes: Collection[str] = (),
+    now: float | None = None,
+    ignore_backoff: bool = False,
+) -> list[MemorySourceRecord]:
     """Атомарно забирает FIFO-порцию pending-сообщений на обработку."""
     bounded_limit = max(1, min(int(limit), 100))
+    current_time = time.time() if now is None else float(now)
+    excluded_json = json.dumps(sorted({str(scope) for scope in exclude_scopes if scope}))
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        # Ждущий источник блокирует более новые ТОЛЬКО в своей области памяти:
-        # порядок важен из-за перезаписи факта (memory_facts уникален по
-        # scope+subject_id+fact_key), а между областями конфликта нет. Глобальный
-        # гейт означал бы, что один недоставленный ход в любом чате останавливает
-        # формирование памяти во всех остальных до перезапуска процесса.
-        rows = conn.execute(
-            "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
-            "status, attempts, last_error, context_text FROM memory_sources AS s "
-            "WHERE s.status='pending' AND NOT EXISTS ("
-            "  SELECT 1 FROM memory_sources AS w "
-            "  WHERE w.status='waiting' AND w.scope=s.scope AND w.id<s.id"
-            ") ORDER BY s.id LIMIT ?",
-            (bounded_limit,),
-        ).fetchall()
-        now = time.time()
+        # Незавершённый источник ('waiting', 'processing' или отложенный на backoff
+        # 'pending') блокирует более новые ТОЛЬКО в своей области памяти: порядок
+        # важен из-за перезаписи факта (memory_facts уникален по scope+subject_id+fact_key),
+        # а между областями конфликта нет.
+        if ignore_backoff:
+            rows = conn.execute(
+                "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
+                "status, attempts, last_error, context_text, next_attempt_at, needs_reconcile "
+                "FROM memory_sources AS s "
+                "WHERE s.status='pending' "
+                "  AND (? = '[]' OR s.scope NOT IN (SELECT value FROM json_each(?))) "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM memory_sources AS w "
+                "    WHERE w.scope=s.scope AND w.id<s.id "
+                "      AND w.status IN ('waiting', 'processing')"
+                "  ) ORDER BY s.id LIMIT ?",
+                (excluded_json, excluded_json, bounded_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, scope, author_id, author_name, message_id, created_at, text, "
+                "status, attempts, last_error, context_text, next_attempt_at, needs_reconcile "
+                "FROM memory_sources AS s "
+                "WHERE s.status='pending' "
+                "  AND s.next_attempt_at<=? "
+                "  AND (? = '[]' OR s.scope NOT IN (SELECT value FROM json_each(?))) "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM memory_sources AS w "
+                "    WHERE w.scope=s.scope AND w.id<s.id "
+                "      AND ("
+                "        w.status IN ('waiting', 'processing') "
+                "        OR (w.status='pending' AND w.next_attempt_at>?)"
+                "      )"
+                "  ) ORDER BY s.id LIMIT ?",
+                (
+                    current_time,
+                    excluded_json,
+                    excluded_json,
+                    current_time,
+                    bounded_limit,
+                ),
+            ).fetchall()
         for row in rows:
             conn.execute(
                 "UPDATE memory_sources SET status='processing', attempts=attempts+1, "
                 "updated_at=? WHERE id=? AND status='pending'",
-                (now, row[0]),
+                (current_time, row[0]),
             )
         conn.commit()
         return [
@@ -697,35 +830,96 @@ def complete_memory_source(source_id: int) -> None:
     """Помечает сообщение обработанным и удаляет полный сырой текст."""
     _db_execute(
         "UPDATE memory_sources SET status='completed', text='', context_text='', "
-        "last_error=NULL, updated_at=? WHERE id=?",
+        "last_error=NULL, next_attempt_at=0, needs_reconcile=0, updated_at=? WHERE id=?",
         (time.time(), source_id),
     )
 
 
-def fail_memory_source(source_id: int, error: str) -> bool:
-    """Возвращает сообщение в очередь или переводит в dead-letter.
+def requeue_cancelled_memory_source(
+    source_id: int,
+    *,
+    needs_reconcile: bool = False,
+    now: float | None = None,
+) -> bool:
+    """Возвращает прерванный при отмене источник в pending без расхода попытки."""
+    current_time = time.time() if now is None else float(now)
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE memory_sources "
+            "SET status='pending', "
+            "    attempts=CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, "
+            "    next_attempt_at=0, "
+            "    needs_reconcile=?, "
+            "    updated_at=? "
+            "WHERE id=? AND status='processing'",
+            (1 if needs_reconcile else 0, current_time, source_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-    Возвращает True, если достигнут терминальный лимит попыток.
+
+def fail_memory_source(
+    source_id: int,
+    error: str,
+    *,
+    allow_dead_letter: bool = True,
+    needs_reconcile: bool = False,
+    retry_delay_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Возвращает сообщение в очередь с backoff или переводит в dead-letter.
+
+    Возвращает True, если достигнут терминальный лимит попыток и переход в
+    dead-letter разрешён (Mem0 подтверждённо чист).
     """
-    rows = _db_execute(
-        "SELECT attempts FROM memory_sources WHERE id=?", (source_id,), fetch=True
-    ) or []
-    attempts = int(rows[0][0]) if rows else MEMORY_SOURCE_MAX_ATTEMPTS
-    terminal = attempts >= MEMORY_SOURCE_MAX_ATTEMPTS
-    status = "dead" if terminal else "pending"
-    params = (status, str(error)[:500], time.time(), source_id)
-    if terminal:
-        _db_execute(
-            "UPDATE memory_sources SET status=?, last_error=?, updated_at=?, "
-            "text='', context_text='' WHERE id=?",
-            params,
-        )
-    else:
-        _db_execute(
-            "UPDATE memory_sources SET status=?, last_error=?, updated_at=? WHERE id=?",
-            params,
-        )
-    return terminal
+    current_time = time.time() if now is None else float(now)
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT attempts FROM memory_sources WHERE id=?",
+            (source_id,),
+        ).fetchone()
+        attempts = int(row[0]) if row else MEMORY_SOURCE_MAX_ATTEMPTS
+        terminal = bool(allow_dead_letter) and attempts >= MEMORY_SOURCE_MAX_ATTEMPTS
+        if terminal:
+            conn.execute(
+                "UPDATE memory_sources SET status='dead', last_error=?, updated_at=?, "
+                "text='', context_text='', next_attempt_at=0, needs_reconcile=0 "
+                "WHERE id=?",
+                (str(error)[:500], current_time, source_id),
+            )
+        else:
+            delay = (
+                compute_memory_retry_delay(attempts)
+                if retry_delay_seconds is None
+                else max(0.0, float(retry_delay_seconds))
+            )
+            conn.execute(
+                "UPDATE memory_sources SET status='pending', last_error=?, updated_at=?, "
+                "next_attempt_at=?, needs_reconcile=? WHERE id=?",
+                (
+                    str(error)[:500],
+                    current_time,
+                    current_time + delay,
+                    1 if needs_reconcile else 0,
+                    source_id,
+                ),
+            )
+        conn.commit()
+        return terminal
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _memory_fact_from_row(row: tuple[Any, ...]) -> MemoryFactRecord:
@@ -825,7 +1019,7 @@ def commit_memory_facts(
         if complete_source_id is not None:
             conn.execute(
                 "UPDATE memory_sources SET status='completed', text='', context_text='', "
-                "last_error=NULL, updated_at=? WHERE id=?",
+                "last_error=NULL, next_attempt_at=0, needs_reconcile=0, updated_at=? WHERE id=?",
                 (now, complete_source_id),
             )
         conn.commit()

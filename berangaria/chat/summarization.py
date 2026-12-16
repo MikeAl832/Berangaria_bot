@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import re
+import time
 from datetime import UTC, datetime
 
 import httpx
@@ -202,6 +203,8 @@ async def summarize_history(
                 {
                     "role": "user",
                     "content": f"[Previous conversation summary: {summary}]",
+                    "created_at": time.time(),
+                    "is_summary": True,
                     "provider_sent": False,
                 }
             ] + keep_recent

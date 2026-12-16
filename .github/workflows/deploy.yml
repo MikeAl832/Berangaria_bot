@@ -67,4 +67,4 @@ jobs:
               -p "${DEPLOY_PORT:-22}" \
               -o StrictHostKeyChecking=accept-new \
               "${DEPLOY_USER}@${DEPLOY_HOST}" \
-              "cd '${DEPLOY_PATH}' && git fetch origin main && git checkout main && git merge --ff-only '${DEPLOY_SHA}' && docker compose stop bot || true && sleep 2 && docker compose up -d --build --remove-orphans"
+              "cd '${DEPLOY_PATH}' && git fetch origin main && git checkout main && git merge --ff-only '${DEPLOY_SHA}' && { docker compose stop bot || true; } && sleep 2 && docker compose up -d --build --remove-orphans"

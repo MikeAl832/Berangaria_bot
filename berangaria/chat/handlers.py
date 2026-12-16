@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from functools import wraps
 
 import httpx
@@ -92,7 +93,6 @@ def _queue_runtime() -> message_queue.QueueRuntime:
         build_memory_text=_build_memory_text,
         extract_forward_info=_extract_forward_info,
         extract_reply_context=_extract_reply_context,
-        log_message_preview=_log_message_preview,
         is_bot_mentioned=is_bot_mentioned,
         should_reply_randomly=should_reply_randomly,
         enqueue_memory_source=enqueue_memory_source,
@@ -371,25 +371,6 @@ def _album_cache_key(file_unique_ids: list[str]) -> str:
     return media_handlers.album_cache_key(file_unique_ids)
 
 
-async def _flush_album_after_delay(album_key: str) -> None:
-    await media_handlers.flush_album_after_delay(album_key, _media_runtime())
-
-
-async def _process_photo_album(data: dict) -> None:
-    await media_handlers.process_photo_album(data, _media_runtime())
-
-
-async def _buffer_album_photo(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    media_group_id: str,
-    caption: str,
-) -> None:
-    await media_handlers.buffer_album_photo(
-        update, context, media_group_id, caption, _media_runtime()
-    )
-
-
 @access_required
 @admin_required
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -621,21 +602,29 @@ def _extract_forward_info(message) -> str | None:
     """Извлекает информацию о пересылке сообщения."""
     if not message.forward_origin:
         return None
-    
+
     origin = message.forward_origin
     forward_type = origin.type
-    
+
     if forward_type == "user":
-        return f"Forwarded from user: {origin.sender_user.first_name}"
+        sender_name = (
+            origin.sender_user.first_name if origin.sender_user else None
+        ) or "Unknown user"
+        return f"Forwarded from user: {escape_user_text(sender_name)}"
     elif forward_type == "hidden_user":
-        return f"Forwarded from: {origin.sender_user_name}"
+        sender_name = origin.sender_user_name or "Unknown user"
+        return f"Forwarded from: {escape_user_text(sender_name)}"
     elif forward_type == "chat":
-        chat_title = origin.sender_chat.title if origin.sender_chat else "Unknown chat"
-        return f"Forwarded from chat: {chat_title}"
+        chat_title = (
+            origin.sender_chat.title if origin.sender_chat else None
+        ) or "Unknown chat"
+        return f"Forwarded from chat: {escape_user_text(chat_title)}"
     elif forward_type == "channel":
-        chat_title = origin.chat.title if origin.chat else "Unknown channel"
-        return f"Forwarded from channel: {chat_title}"
-    
+        chat_title = (
+            origin.chat.title if origin.chat else None
+        ) or "Unknown channel"
+        return f"Forwarded from channel: {escape_user_text(chat_title)}"
+
     return None
 
 
@@ -695,32 +684,6 @@ async def queue_message(update: Update, context: ContextTypes.DEFAULT_TYPE,
     )
 
 
-async def _enqueue_buffered(
-    *,
-    buffer_key: str,
-    msg_data: dict,
-    update,
-    context: ContextTypes.DEFAULT_TYPE,
-    key: str,
-    is_group: bool,
-    user_id: int,
-    user_name: str,
-    mentioned: bool,
-):
-    await message_queue.enqueue_buffered(
-        buffer_key=buffer_key,
-        msg_data=msg_data,
-        update=update,
-        context=context,
-        key=key,
-        is_group=is_group,
-        user_id=user_id,
-        user_name=user_name,
-        mentioned=mentioned,
-        runtime=_queue_runtime(),
-    )
-
-
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE): 
     if update.message is None:
         return
@@ -761,6 +724,23 @@ async def handle_edited_message(update: Update, context: ContextTypes.DEFAULT_TY
     buffer_key = f"{chat_id}_{user_id}"
 
     key = get_history_key(chat_id, not is_group, user_id)
+    is_other_bot = bool(getattr(edited.from_user, "is_bot", False))
+
+    def _sync_memory_source() -> None:
+        if is_other_bot:
+            return
+        if new_text.strip():
+            state.update_memory_source_text(
+                scope=key,
+                message_id=edited.message_id,
+                text=new_text,
+            )
+        else:
+            state.abandon_memory_source_by_message(
+                scope=key,
+                message_id=edited.message_id,
+            )
+
     async with _buffer_lock:
         data = message_buffer.get(buffer_key)
         if data:
@@ -770,12 +750,7 @@ async def handle_edited_message(update: Update, context: ContextTypes.DEFAULT_TY
                     m["text"] = new_text
                     if "telegram_text" in m:
                         m["telegram_text"] = new_text
-                    if new_text.strip() and not getattr(edited.from_user, "is_bot", False):
-                        state.update_memory_source_text(
-                            scope=key,
-                            message_id=edited.message_id,
-                            text=new_text,
-                        )
+                    _sync_memory_source()
                     logger.info(
                         f"✏️ [cyan]Правка в буфере[/] (msg_id={edited.message_id}): "
                         f"'{old_text[:40]}' → '{new_text[:40]}'"
@@ -794,12 +769,7 @@ async def handle_edited_message(update: Update, context: ContextTypes.DEFAULT_TY
             histories[key] = history
             touch_activity(key)
             save_history(key)
-            if new_text.strip():
-                state.update_memory_source_text(
-                    scope=key,
-                    message_id=edited.message_id,
-                    text=new_text,
-                )
+            _sync_memory_source()
             logger.info(
                 f"✏️ [cyan]Правка в истории[/] (msg_id={edited.message_id}, key={key}): "
                 f"→ '{new_text[:40]}'"
@@ -862,8 +832,19 @@ async def handle_chat_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = now_local()
     timestamp = f"{now.hour:02d}:{now.minute:02d}"
 
-    author_kind = "Owner" if user_id == OWNER_USER_ID else "User"
-    parts = [f"[{author_kind}: {user_name}] [Time: {timestamp}] [Event: {event_text}]"]
+    is_other_bot = bool(getattr(msg.from_user, "is_bot", False))
+    if is_other_bot:
+        author_kind = "Bot"
+    elif OWNER_USER_ID is not None and user_id == OWNER_USER_ID:
+        author_kind = "Owner"
+    else:
+        author_kind = "User"
+    safe_user_name = escape_user_text(user_name)
+    parts = [
+        f"[{author_kind}: {safe_user_name}]",
+        f"[Time: {timestamp}]",
+        f"[Event: {escape_user_text(event_text)}]",
+    ]
     if media_desc:
         parts.append(f"[Image description: {escape_user_text(media_desc)}]")
     content = " ".join(parts)
@@ -876,12 +857,18 @@ async def handle_chat_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 histories[key] = []
             history = histories[key]
             next_sid = max((m.get("sid", 0) for m in history), default=0) + 1
+            msg_date = getattr(msg, "date", None)
+            created_at = (
+                msg_date.timestamp() if msg_date is not None else time.time()
+            )
             history.append(
                 {
                     "role": "user",
                     "content": content,
                     "sid": next_sid,
                     "mid": msg.message_id,
+                    "created_at": created_at,
+                    "is_event": True,
                     "provider_sent": False,
                 }
             )

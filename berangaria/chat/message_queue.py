@@ -11,7 +11,11 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from berangaria.analytics import store as analytics_store
-from berangaria.chat.history_rendering import extract_plain_text
+from berangaria.chat.history_rendering import (
+    extract_plain_text,
+    filter_recent_chat_entries,
+    is_summary_entry,
+)
 from berangaria.chat.turn_outcome import TurnOutcome
 from berangaria.config import (
     MEMORY_CONTEXT_MAX_AGE_SECONDS,
@@ -58,7 +62,6 @@ class QueueRuntime:
     extract_reply_context: Callable[
         [Any], tuple[str | None, str | None, bool, int | None]
     ]
-    log_message_preview: Callable[[str], str]
     is_bot_mentioned: Callable[..., tuple[bool, str]]
     should_reply_randomly: Callable[..., bool]
     enqueue_memory_source: Callable[..., int]
@@ -85,20 +88,15 @@ def _build_memory_context_snippet(
     seen_texts: set[str] = set()
 
     if max_messages > 0:
-        history = histories.get(key) or []
+        history = filter_recent_chat_entries(
+            histories.get(key) or [],
+            current_created_at=current_created_at,
+            max_age_seconds=max_age_seconds,
+            keep_last=False,
+        )
         picked: list[str] = []
         for entry in reversed(history):
             role = entry.get("role")
-            if role not in {"user", "assistant"}:
-                continue
-            if (
-                current_created_at is not None
-                and max_age_seconds
-                and max_age_seconds > 0
-            ):
-                entry_ts = entry.get("created_at")
-                if isinstance(entry_ts, (int, float)) and current_created_at - float(entry_ts) > max_age_seconds:
-                    continue
             if role == "user" and entry.get("author_kind") == "bot":
                 continue
             if role == "user":
@@ -167,10 +165,11 @@ async def process_buffered_messages(
     author_kind = first_msg.get("author_kind") or "User"
     if author_kind not in ("User", "Owner", "Bot"):
         author_kind = "User"
-    message_parts = [f"[{author_kind}: {user_name}] [Time: {timestamp}]"]
+    safe_user_name = escape_user_text(user_name)
+    message_parts = [f"[{author_kind}: {safe_user_name}] [Time: {timestamp}]"]
 
     if first_msg.get("forward_info"):
-        message_parts.append(f"[{first_msg['forward_info']}]")
+        message_parts.append(f"[{escape_user_text(first_msg['forward_info'])}]")
     if first_msg.get("reply_to_name"):
         reply_to_name = escape_user_text(first_msg["reply_to_name"])
         reply_to_text = escape_user_text(first_msg.get("reply_to_text") or "")
@@ -272,6 +271,14 @@ async def process_buffered_messages(
             state.save_history(key)
 
         if not mentioned:
+            if author_kind == "Bot":
+                logger.debug(
+                    "🤫 [dim]Ambient пропущен (сообщение другого бота):[/] %s (ключ=%s)",
+                    user_name,
+                    key,
+                )
+                return TurnOutcome.SILENT
+
             # Не тратим вероятность/cooldown на мусорную реплику: этот gate
             # должен сработать раньше случайного выбора и тем более LLM-вызова.
             if not media_items and not combined_images and is_low_signal_user_text(combined_text):
@@ -331,10 +338,15 @@ async def process_buffered_messages(
                     return TurnOutcome.SILENT
                 state.random_reply_cooldown[chat_id] = now_mono
             else:
+                activity_history = [
+                    entry
+                    for entry in previous_history
+                    if not is_summary_entry(entry)
+                ]
                 if not runtime.should_reply_randomly(
                     chat_id,
                     activity_token,
-                    previous_history,
+                    activity_history,
                     current_created_at,
                 ):
                     return TurnOutcome.SILENT

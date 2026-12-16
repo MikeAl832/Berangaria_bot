@@ -1,6 +1,7 @@
 """Persist the assistant side of a confirmed Telegram turn."""
 
 import copy
+import time
 from typing import Any
 
 from berangaria.chat.outgoing_message import DeliveredMessage
@@ -21,6 +22,7 @@ async def save_assistant_turn(
     provider_message: dict | None = None,
     provider_messages: list[dict] | None = None,
     delivered_messages: list[DeliveredMessage] | None = None,
+    sent_mid: int | None = None,
 ) -> dict | None:
     """Append delivered text plus the byte-stable provider side of the turn.
 
@@ -40,6 +42,7 @@ async def save_assistant_turn(
     entry = {
         "role": "assistant",
         "content": text,
+        "created_at": time.time(),
         # A freshly delivered Telegram reply has not appeared in a provider
         # request yet. Incoming reactions may still be attached to this row
         # without changing any prefix the provider could have cached.
@@ -56,6 +59,8 @@ async def save_assistant_turn(
             }
             for message in delivered_messages
         ]
+    elif sent_mid:
+        entry["mid"] = sent_mid
     if turn.reactions_made:
         entry["reactions"] = list(turn.reactions_made)
     if turn.stickers_made:
@@ -102,17 +107,3 @@ async def save_assistant_turn(
         touch_activity(key)
         save_history(key)
     return entry
-
-
-async def remember_bot_message_id(
-    entry: dict | None,
-    sent_mid: int | None,
-    *,
-    key: str,
-) -> None:
-    """Attach Telegram's ID so later incoming reactions resolve correctly."""
-    if entry is None or not sent_mid:
-        return
-    async with get_history_lock(key):
-        entry["mid"] = sent_mid
-        save_history(key)

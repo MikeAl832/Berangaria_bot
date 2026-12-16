@@ -3,7 +3,7 @@
 
 Общий модуль для:
   - scripts/build_sticker_index.py (one-off jsonl -> Qdrant indexing)
-  - berangaria/chat/llm_client.py (runtime lookup by description via the send_sticker tool)
+  - berangaria/tools/dispatch.py (runtime lookup by description via the send_sticker tool)
 
 Эмбеддинги считаем той же моделью, что и mem0 (Gemini `EMBEDDING_MODEL`),
 but straight over REST (like berangaria/media/vision.py) — for control over batching,
@@ -118,7 +118,12 @@ def _embed_batch_request(texts, task_type, timeout=60.0, max_retries=8):
         ]
     }
     data = _post_embed(url, headers, body, timeout=timeout, max_retries=max_retries)
-    return [_l2_normalize(e["values"]) for e in data["embeddings"]]
+    vecs = [_l2_normalize(e["values"]) for e in data["embeddings"]]
+    if len(vecs) != len(texts):
+        raise ValueError(
+            f"batchEmbedContents returned {len(vecs)} embeddings for {len(texts)} texts"
+        )
+    return vecs
 
 
 def _embed_single_request(text, task_type, timeout=60.0, max_retries=8):
@@ -288,8 +293,12 @@ def upsert_stickers(records, client=None, batch_size=50, sleep_between=0.0, on_p
         texts = [sticker_text(r) for r in chunk]
         vecs = embed_texts(texts, task_type="RETRIEVAL_DOCUMENT",
                            batch_size=batch_size, sleep_between=sleep_between)
+        if len(vecs) != len(chunk):
+            raise ValueError(
+                f"embed_texts returned {len(vecs)} vectors for {len(chunk)} stickers"
+            )
         points = []
-        for r, v in zip(chunk, vecs):
+        for r, v in zip(chunk, vecs, strict=True):
             fid = r.get("filename")
             if not fid:
                 continue
@@ -392,11 +401,6 @@ def load_sticker_records(path) -> list[dict]:
         if isinstance(row, dict):
             recs.append(row)
     return recs
-
-
-def load_jsonl(path) -> list[dict]:
-    """Backward-compatible alias for :func:`load_sticker_records`."""
-    return load_sticker_records(path)
 
 
 # ---- Маркер версии формата индекса (для авто-миграции при старте) ----

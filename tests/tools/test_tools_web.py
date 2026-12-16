@@ -2,7 +2,10 @@
 Характеризационные тесты berangaria/tools/web.py: rate limiter и read_url.
 Сеть не трогаем — httpx.Client подменяется фейком.
 """
+import ipaddress
 from typing import ClassVar
+
+import pytest
 
 from berangaria.tools import web as tools
 
@@ -386,3 +389,179 @@ def test_deepseek_fetch_returns_markdown_content(monkeypatch):
     assert captured["json"] == {"url": "https://example.com/article"}
     assert "Заголовок: Example Page" in out
     assert "Чистый текст страницы" in out
+
+
+# ---------- _is_public_ip / SSRF hardening ----------
+
+
+@pytest.mark.parametrize(
+    "raw_ip",
+    [
+        # IPv4 multicast
+        "224.0.0.1",
+        "239.255.255.250",
+        # IPv6 multicast
+        "ff02::1",
+        "ff0e::1",
+        # NAT64 well-known prefix embedding loopback / IMDS / private / multicast
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::7f00:1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::224.0.0.1",
+        # NAT64 local-use prefix
+        "64:ff9b:1::127.0.0.1",
+        "64:ff9b:1::93.184.216.34",
+        # Deprecated site-local & IPv4-embedded IPv6 forms
+        "fec0::1",
+        "::ffff:127.0.0.1",
+        "::ffff:224.0.0.1",
+        "::ffff:169.254.169.254",
+        "2002:7f00:0001::1",
+        "2001:0000:7f00:0001:0000:0000:80ff:fffe",
+        # Standard non-public IPv4 / IPv6
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "240.0.0.1",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+    ],
+)
+def test_is_public_ip_rejects_multicast_nat64_and_non_public(raw_ip):
+    assert tools._is_public_ip(ipaddress.ip_address(raw_ip)) is False
+
+
+@pytest.mark.parametrize(
+    "raw_ip",
+    [
+        "93.184.216.34",
+        "1.1.1.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+    ],
+)
+def test_is_public_ip_accepts_public_ipv4_and_ipv6(raw_ip):
+    assert tools._is_public_ip(ipaddress.ip_address(raw_ip)) is True
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://224.0.0.1/",
+        "http://239.255.255.250:1900/",
+        "http://[ff02::1]/",
+        "http://[ff0e::1]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "http://[64:ff9b::10.0.0.1]/",
+        "http://[64:ff9b:1::127.0.0.1]/",
+        "http://[fec0::1]/",
+        "http://[::ffff:224.0.0.1]/",
+    ],
+)
+def test_read_url_rejects_multicast_and_nat64_literals(monkeypatch, url):
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    result = tools.read_url(url)
+
+    assert "отклонён" in result.lower()
+    assert "локальным" in result.lower()
+    assert _FakeClient.responses == []
+
+
+@pytest.mark.parametrize(
+    "resolved_ips",
+    [
+        ["224.0.0.1"],
+        ["239.255.255.250"],
+        ["ff02::1"],
+        ["ff0e::1"],
+        ["64:ff9b::127.0.0.1"],
+        ["64:ff9b::169.254.169.254"],
+        ["64:ff9b::10.0.0.1"],
+        ["93.184.216.34", "64:ff9b::169.254.169.254"],
+        ["93.184.216.34", "224.0.0.1"],
+    ],
+)
+def test_read_url_rejects_dns_resolving_to_multicast_or_nat64(monkeypatch, resolved_ips):
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    def fake_getaddrinfo(host, port, **kw):
+        entries = []
+        for addr in resolved_ips:
+            parsed_ip = ipaddress.ip_address(addr)
+            family = (
+                tools.socket.AF_INET6
+                if parsed_ip.version == 6
+                else tools.socket.AF_INET
+            )
+            sockaddr = (addr, port, 0, 0) if parsed_ip.version == 6 else (addr, port)
+            entries.append((family, tools.socket.SOCK_STREAM, 6, "", sockaddr))
+        return entries
+
+    monkeypatch.setattr(tools.socket, "getaddrinfo", fake_getaddrinfo)
+
+    result = tools.read_url("https://ssrf.example/check")
+
+    assert "отклонён" in result.lower()
+    assert "локальным" in result.lower()
+    assert _FakeClient.responses == []
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_pinned_url"),
+    [
+        ("https://93.184.216.34/page", "https://93.184.216.34/page"),
+        ("https://1.1.1.1/", "https://1.1.1.1/"),
+        (
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/page",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/page",
+        ),
+    ],
+)
+def test_read_url_accepts_public_ipv4_and_ipv6_literals(
+    monkeypatch, url, expected_pinned_url
+):
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    result = tools.read_url(url)
+
+    assert _FakeClient.captured["url"] == expected_pinned_url
+    assert "Привет мир" in result
+
+
+def test_read_url_accepts_dns_resolving_to_public_ipv6(monkeypatch):
+    monkeypatch.setattr(tools, "SEARCH_PROVIDER", "ddgs")
+    monkeypatch.setattr(tools.httpx, "Client", _FakeClient)
+    _FakeClient.responses.clear()
+
+    public_v6 = "2606:2800:220:1:248:1893:25c8:1946"
+
+    def fake_getaddrinfo(host, port, **kw):
+        return [
+            (
+                tools.socket.AF_INET6,
+                tools.socket.SOCK_STREAM,
+                6,
+                "",
+                (public_v6, port, 0, 0),
+            )
+        ]
+
+    monkeypatch.setattr(tools.socket, "getaddrinfo", fake_getaddrinfo)
+
+    result = tools.read_url("https://ipv6.example/page")
+
+    assert _FakeClient.captured["url"] == f"https://[{public_v6}]/page"
+    assert _FakeClient.captured["headers"]["Host"] == "ipv6.example"
+    assert _FakeClient.captured["extensions"]["sni_hostname"] == "ipv6.example"
+    assert "Привет мир" in result

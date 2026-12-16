@@ -138,7 +138,7 @@ def setup_logging(
     Настраивает цветной вывод в консоль и чистый (без тегов) вывод в файл.
     
     ВАРИАНТ 3A:
-    - Консоль: INFO (чистый вывод) или DEBUG (если debug=True)
+    - Консоль: level (по умолчанию INFO) или DEBUG (если debug=True или verbose=True)
     - Файл: ВСЕГДА DEBUG (полный аудит для разбора)
     
     Args:
@@ -152,9 +152,13 @@ def setup_logging(
     # Root logger всегда на DEBUG, чтобы файл всё ловил
     root.setLevel(logging.DEBUG)
 
-    # Убираем возможные старые хендлеры (на случай повторного вызова)
+    # Убираем и закрываем возможные старые хендлеры (на случай повторного вызова)
     for handler in root.handlers[:]:
         root.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            continue
 
     datefmt = "%Y-%m-%d %H:%M:%S"
 
@@ -164,11 +168,11 @@ def setup_logging(
     console = logging.StreamHandler()
     console.setFormatter(ColorFormatter(datefmt=datefmt))
     
-    # Уровень консоли зависит от debug флага
+    # Уровень консоли зависит от debug/verbose флагов и базового level
     if debug or verbose:
         console.setLevel(logging.DEBUG)
     else:
-        console.setLevel(logging.INFO)
+        console.setLevel(level)
     
     root.addHandler(console)
 
@@ -206,7 +210,6 @@ def setup_logging(
             "urllib3",
             "openai",
             "google_genai",
-            "apscheduler",
             "h2",
             "hpack",
             "rustls",

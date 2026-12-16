@@ -34,7 +34,6 @@ def _runtime(stream_callback):
     return CompletionRuntime(
         update=update,
         context=SimpleNamespace(),
-        mentioned=False,
         api_url="https://openrouter.test/chat/completions",
         streaming_enabled=True,
         update_interval_seconds=0.8,
@@ -137,3 +136,26 @@ def test_explicit_stream_error_does_not_trigger_nonstreaming_fallback():
 
     assert result is stream_error
     assert client.posts == []
+
+
+@pytest.mark.parametrize("raw_code", [200, 399, 600, "not-an-int", None])
+def test_nonstreaming_in_band_error_clamps_invalid_status_to_502(raw_code):
+    error = {"message": "Upstream error"}
+    if raw_code is not None:
+        error["code"] = raw_code
+    client = _Client(_JsonResponse({"id": "gen-clamp", "error": error}))
+
+    async def unused_stream(*args, **kwargs):
+        raise AssertionError("streaming must stay disabled")
+
+    runtime = replace(_runtime(unused_stream), streaming_enabled=False)
+
+    result = asyncio.run(request_completion(
+        client,
+        {"model": "test"},
+        {},
+        SimpleNamespace(status_message=None),
+        runtime,
+    ))
+
+    assert result.status_code == 502

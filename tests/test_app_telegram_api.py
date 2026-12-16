@@ -141,3 +141,31 @@ def test_post_init_installs_get_updates_probe():
     app = main.build_telegram_application()
     asyncio.run(app.post_init(app))
     assert getattr(app.bot.get_updates, "_berangaria_poll_probe", False) is True
+
+
+def test_periodic_summarization_awaits_async_cleanup_old_chats(monkeypatch):
+    """H13: periodic_summarization must await async state.cleanup_old_chats."""
+    sleep_calls = 0
+    cleanup_awaited = []
+
+    async def fake_sleep(seconds):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls > 1:
+            raise asyncio.CancelledError
+
+    async def fake_slot():
+        return 0
+
+    async def fake_cleanup(*, max_age_hours=72):
+        cleanup_awaited.append(max_age_hours)
+        return 1
+
+    monkeypatch.setattr(main.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(main, "run_scheduled_summarization_slot", fake_slot)
+    monkeypatch.setattr(main.state, "cleanup_old_chats", fake_cleanup)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.periodic_summarization())
+
+    assert cleanup_awaited == [72]

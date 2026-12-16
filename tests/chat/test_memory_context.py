@@ -547,3 +547,223 @@ def test_run_llm_turn_short_circuits_empty_sqlite_and_falls_back_on_decision_err
     assert calls["decisions"] == 1
     assert calls["mem0"] == 1
     assert "Миша использует редактор Helix" in calls["payload"][-1]["content"]
+
+
+def test_extract_plain_text_strips_summaries_events_and_extended_tags():
+    from berangaria.chat.history_rendering import extract_plain_text
+
+    assert extract_plain_text("[Previous conversation summary: RTX 5070 Ti]") == ""
+    assert (
+        extract_plain_text(
+            "[Previous conversation summary: тема\n[данные доступа удалены]\n[Message: nested]]"
+        )
+        == ""
+    )
+    assert (
+        extract_plain_text(
+            '[User: Аня] [Time: 10:00] [Event: changed the group name to "Новое"]'
+        )
+        == ""
+    )
+    assert (
+        extract_plain_text(
+            "[Owner: Миша] [Time: 10:00] [Event: changed the group photo] [Image description: кот]"
+        )
+        == ""
+    )
+    assert extract_plain_text("[Event: removed the group photo]") == ""
+    assert extract_plain_text("[Owner: Миша] [Time: 10:00] привет без тега") == "привет без тега"
+    assert (
+        extract_plain_text(
+            "[Bot: PeerBot] [Time: 10:00] [Audio description: шум] текст бота"
+        )
+        == "текст бота"
+    )
+    assert (
+        extract_plain_text("[User: Аня] [Forwarded from: Скрытый] пересланный текст")
+        == "пересланный текст"
+    )
+
+
+def test_summary_and_chat_event_do_not_leak_into_memory_context(
+    monkeypatch, isolated_db
+):
+    from berangaria.chat import memory_context, summarization
+    from berangaria.chat.history_rendering import extract_plain_text
+    from berangaria.chat.turn_outcome import TurnOutcome
+
+    class SummaryClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, json, headers):
+            return summarization.httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Резюме старых фактов про видеокарту RTX 5070 Ti"
+                            }
+                        }
+                    ]
+                },
+                request=summarization.httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(summarization.httpx, "AsyncClient", SummaryClient)
+    monkeypatch.setattr(summarization, "SUMMARY_INTERVAL", 1)
+    monkeypatch.setattr(summarization.time, "time", lambda: 1500.0)
+
+    summarized = asyncio.run(
+        summarization.summarize_history(
+            [
+                {"role": "user", "content": "[Message: старое]", "sid": 1},
+                {
+                    "role": "user",
+                    "author_name": "Миша",
+                    "content": "[User: Миша] [Time: 10:00] [Message: поговорим про кофе]",
+                    "sid": 2,
+                },
+            ]
+        )
+    )
+    assert summarized[0]["is_summary"] is True
+    assert summarized[0]["created_at"] == 1500.0
+
+    key = "group_-501"
+    state.histories[key] = list(summarized)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+    monkeypatch.setattr(handlers.time, "time", lambda: 1510.0)
+
+    async def noop_llm(*args, **kwargs):
+        return TurnOutcome.DELIVERED
+
+    monkeypatch.setattr(handlers, "send_llm_request", noop_llm)
+    chat = SimpleNamespace(id=-501, type="supergroup", title="Группа")
+    event_msg = SimpleNamespace(
+        chat=chat,
+        from_user=SimpleNamespace(id=42, first_name="Миша", is_bot=False),
+        message_id=910,
+        date=None,
+        new_chat_title="Название про Python и Linux",
+        delete_chat_photo=False,
+        new_chat_photo=None,
+    )
+    asyncio.run(
+        handlers.handle_chat_event(
+            SimpleNamespace(
+                message=event_msg,
+                effective_chat=chat,
+                effective_user=event_msg.from_user,
+            ),
+            SimpleNamespace(bot=SimpleNamespace(id=999)),
+        )
+    )
+    event_entry = state.histories[key][-1]
+    assert event_entry["is_event"] is True
+    assert event_entry["created_at"] == 1510.0
+
+    # Also test legacy summary and legacy event rows without structural flags.
+    history = [
+        {
+            "role": "user",
+            "content": "[Previous conversation summary: Легаси резюме про старую тему]",
+        },
+        summarized[0],
+        summarized[1],
+        {"role": "assistant", "content": "люблю эспрессо"},
+        {
+            "role": "user",
+            "content": '[Owner: Миша] [Time: 10:01] [Event: changed the group photo]',
+        },
+        event_entry,
+    ]
+
+    for extractor in (extract_plain_text, lambda value: str(value)):
+        search_q = memory_context.build_search_query(
+            history,
+            "Миша",
+            min_chars=4,
+            recent_messages=4,
+            extract_plain_text=extractor,
+        )
+        relevance_q = memory_context.build_relevance_query(
+            history,
+            "Миша",
+            min_chars=4,
+            extract_plain_text=extractor,
+        )
+        snippet = memory_context.build_dialogue_snippet(
+            history,
+            max_messages=6,
+            max_chars=1200,
+            extract_plain_text=extractor,
+        )
+        for text in (search_q, relevance_q, snippet):
+            assert "Previous conversation summary" not in text
+            assert "Резюме старых фактов" not in text
+            assert "Легаси резюме" not in text
+            assert "Название про Python" not in text
+            assert "changed the group photo" not in text
+            assert "Event:" not in text
+            assert "поговорим про кофе" in text
+        assert "Бер: люблю эспрессо" in snippet
+
+    # When history contains only summary/event rows, queries must not return them.
+    only_service = [summarized[0], event_entry]
+    assert (
+        memory_context.build_search_query(
+            only_service,
+            "Я",
+            min_chars=4,
+            recent_messages=3,
+            extract_plain_text=extract_plain_text,
+        )
+        == ""
+    )
+    assert (
+        memory_context.build_relevance_query(
+            only_service,
+            "Я",
+            min_chars=4,
+            extract_plain_text=extract_plain_text,
+        )
+        == ""
+    )
+    assert (
+        memory_context.build_dialogue_snippet(
+            only_service,
+            max_messages=4,
+            max_chars=1200,
+            extract_plain_text=extract_plain_text,
+        )
+        == ""
+    )
+
+    # Assistant messages literally mentioning [Event: ...] or [Previous conversation summary: ...]
+    # must NOT be misclassified as service/summary rows.
+    assistant_with_tags = [
+        {
+            "role": "assistant",
+            "content": "В логе написано [Event: timeout]",
+        },
+        {
+            "role": "assistant",
+            "content": "[Previous conversation summary: цитата бота]",
+        },
+    ]
+    dialogue = memory_context.build_dialogue_snippet(
+        assistant_with_tags,
+        max_messages=4,
+        max_chars=1200,
+        extract_plain_text=extract_plain_text,
+    )
+    assert "Бер: В логе написано [Event: timeout]" in dialogue
+    assert "Бер: [Previous conversation summary: цитата бота]" in dialogue

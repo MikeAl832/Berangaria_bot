@@ -241,6 +241,30 @@ def test_clean_reply_humanizes_internal_memory_tag():
     assert _clean_reply(reply) == "Факта нет ни в долгосрочной памяти, ни в сообщениях чата"
 
 
+def test_clean_reply_preserves_code_block_indentation_and_leading_dot_lines():
+    reply = (
+        "<think>черновик</think>Вот так [#4] :\n"
+        "```python\n"
+        "def run():\n"
+        "    if True:\n"
+        "        return 1\n"
+        "```\n"
+        "obj\n"
+        "    .method()"
+    )
+
+    assert _clean_reply(reply) == (
+        "Вот так:\n"
+        "```python\n"
+        "def run():\n"
+        "    if True:\n"
+        "        return 1\n"
+        "```\n"
+        "obj\n"
+        "    .method()"
+    )
+
+
 # ---------- _render_history_for_api ----------
 
 def test_render_prepends_sid_to_user():

@@ -2,6 +2,9 @@
 import json
 from pathlib import Path
 
+import pytest
+
+from berangaria.stickers import store as sticker_store
 from berangaria.stickers.store import load_sticker_records, sticker_text
 
 
@@ -69,3 +72,50 @@ def test_repo_catalogue_loads_if_present():
     assert all(r.get("filename") for r in rows)
     sample = sticker_text(rows[0])
     assert rows[0].get("emotion", "") in sample or "emotion" not in rows[0]
+
+
+def test_removed_load_jsonl_alias():
+    assert not hasattr(sticker_store, "load_jsonl")
+
+
+def test_embed_texts_falls_back_on_batch_length_mismatch(monkeypatch):
+    monkeypatch.setattr(sticker_store, "GEMINI_API_KEY", "test-key")
+    single_calls = []
+
+    def fake_post(url, headers, body, timeout=60.0, max_retries=8):
+        if url.endswith(":batchEmbedContents"):
+            return {"embeddings": [{"values": [3.0, 4.0]}]}
+        text = body["content"]["parts"][0]["text"]
+        single_calls.append(text)
+        return {"embedding": {"values": [3.0, 4.0]}}
+
+    monkeypatch.setattr(sticker_store, "_post_embed", fake_post)
+
+    vecs = sticker_store.embed_texts(["one", "two"], batch_size=2)
+
+    assert single_calls == ["one", "two"]
+    assert len(vecs) == 2
+    assert vecs[0] == pytest.approx([0.6, 0.8])
+    assert vecs[1] == pytest.approx([0.6, 0.8])
+
+
+def test_upsert_stickers_raises_on_embedding_count_mismatch(monkeypatch):
+    upserts = []
+
+    class _FakeClient:
+        def collection_exists(self, name):
+            return True
+
+        def upsert(self, **kwargs):
+            upserts.append(kwargs)
+
+    monkeypatch.setattr(sticker_store, "embed_texts", lambda *a, **kw: [[1.0, 0.0]])
+
+    records = [
+        {"filename": "id-1", "emotion": "радость"},
+        {"filename": "id-2", "emotion": "грусть"},
+    ]
+    with pytest.raises(ValueError, match="returned 1 vectors for 2 stickers"):
+        sticker_store.upsert_stickers(records, client=_FakeClient(), batch_size=10)
+
+    assert upserts == []

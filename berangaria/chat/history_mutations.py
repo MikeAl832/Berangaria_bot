@@ -33,7 +33,7 @@ def _message_tag(text: str, *, is_group: bool) -> str:
 
 def _replace_message_tag(content: str, new_tag: str) -> str:
     if _MESSAGE_TAG_RE.search(content or ""):
-        return _MESSAGE_TAG_RE.sub(new_tag, content, count=1)
+        return _MESSAGE_TAG_RE.sub(lambda _: new_tag, content, count=1)
     if content:
         return f"{content} {new_tag}"
     return new_tag

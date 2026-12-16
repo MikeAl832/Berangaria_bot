@@ -1,5 +1,5 @@
 httpx==0.28.1
-python-telegram-bot[job-queue]==22.8
+python-telegram-bot==22.8
 mem0ai==2.2.1
 google-genai==3.4.0
 python-dotenv==1.2.4

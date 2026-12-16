@@ -1,10 +1,11 @@
-﻿"""Settings loading: config.yaml holds the non-secret defaults, env overrides them.
+"""Settings loading: config.yaml holds the non-secret defaults, env overrides them.
 
 Secrets come only from the environment (.env or docker compose env_file);
 everything else is set in config.yaml at the repository root.
 """
 import copy
 import os
+from collections.abc import MutableMapping
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -243,7 +244,7 @@ GEMINI_UPLOAD_BACKOFF_MAX = config_yaml.get("gemini_upload_backoff_max", 5.0)
 # ========================================
 # 🧠 ПАМЯТЬ (Mem0 + Embeddings)
 # ========================================
-MEM0_LLM_MODEL = config_yaml.get("mem0_llm_model", "deepseek-v4-flash")
+MEM0_LLM_MODEL = config_yaml.get("mem0_llm_model", "deepseek-flash")
 MEMORY_VERIFIER_PROVIDER = _str_setting(
     "BOT_MEMORY_VERIFIER_PROVIDER",
     "memory_verifier_provider",
@@ -262,7 +263,7 @@ MEMORY_INTAKE_GATE_ENABLED = _bool_setting(
 MEMORY_INTAKE_THRESHOLD = max(
     0.05,
     min(
-        _float_setting("BOT_MEMORY_INTAKE_THRESHOLD", "memory_intake_threshold", 0.45),
+        _float_setting("BOT_MEMORY_INTAKE_THRESHOLD", "memory_intake_threshold", 0.35),
         0.99,
     ),
 )
@@ -404,11 +405,9 @@ STICKER_SYNC_MAX_PER_START = config_yaml.get("sticker_sync_max_per_start", 0)
 STICKER_INDEX_VERSION = _as_int(config_yaml.get("sticker_index_version", 3), 3)
 # One-shot send_sticker(query) attempts per turn (search+send). Default 2 = one
 # refined retry if the first query misses; success ends the turn immediately.
-_sticker_send_cap = config_yaml.get(
-    "sticker_send_max_per_turn",
-    config_yaml.get("sticker_find_max_per_turn", 2),
+STICKER_SEND_MAX_PER_TURN = max(
+    1, min(_as_int(config_yaml.get("sticker_send_max_per_turn", 2), 2), 5)
 )
-STICKER_SEND_MAX_PER_TURN = max(1, min(_as_int(_sticker_send_cap, 2), 5))
 
 # ========================================
 # 🔍 SEARCH
@@ -711,15 +710,76 @@ def apply_chat_gateway(payload: dict, *, session_id: str | None) -> dict:
             payload["provider"] = copy.deepcopy(OPENROUTER_PROVIDER)
     return payload
 
+
+def _merge_no_proxy_entries(*raw_values: str, required: tuple[str, ...] = ()) -> str:
+    """Merge comma-separated no_proxy entries, preserving order without duplicates."""
+    entries: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if not raw:
+            continue
+        for item in raw.split(","):
+            host = item.strip()
+            if not host:
+                continue
+            key = host.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append(host)
+    for host in required:
+        clean = host.strip()
+        if not clean:
+            continue
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            entries.append(clean)
+    return ",".join(entries)
+
+
+def _ensure_local_no_proxy(
+    env: MutableMapping[str, str],
+    *,
+    qdrant_host: str = "",
+) -> str:
+    """Ensure local loopback and Qdrant hosts bypass HTTP(S) proxies.
+
+    Leaves operator-configured ``HTTP_PROXY`` / ``HTTPS_PROXY`` untouched and
+    preserves existing ``no_proxy`` / ``NO_PROXY`` entries. When ``NO_PROXY``
+    (or another casing on case-sensitive platforms) is already set, it is
+    merged and kept consistent with ``no_proxy``.
+    """
+    required: list[str] = ["localhost", "127.0.0.1"]
+    host = (qdrant_host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].strip()
+    if host and not any(ch.isspace() or ch == "," for ch in host):
+        required.append(host)
+
+    raw_values: list[str] = []
+    if "no_proxy" in env:
+        raw_values.append(env["no_proxy"])
+    other_keys = [
+        key for key in list(env) if key.lower() == "no_proxy" and key != "no_proxy"
+    ]
+    for key in other_keys:
+        raw_values.append(env[key])
+
+    merged = _merge_no_proxy_entries(*raw_values, required=tuple(required))
+    env["no_proxy"] = merged
+    for key in other_keys:
+        env[key] = merged
+    return merged
+
+
 # ========================================
 # 🧠 MEM0 КОНФИГУРАЦИЯ
 # ========================================
 
-# Отключаем телеметрию и прокси
+# Отключаем телеметрию Mem0 и гарантируем обход прокси для локальных адресов и Qdrant,
+# не затрагивая операторские HTTP_PROXY / HTTPS_PROXY и существующий no_proxy.
 os.environ["MEM0_TELEMETRY"] = "false"
-os.environ['HTTP_PROXY'] = ''
-os.environ['HTTPS_PROXY'] = ''
-os.environ['no_proxy'] = 'localhost,127.0.0.1'
+_ensure_local_no_proxy(os.environ, qdrant_host=QDRANT_HOST)
 
 _qdrant_vector_config = (
     {

@@ -1,4 +1,6 @@
+import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,11 +10,13 @@ from berangaria.core.utils import (
     calculate_random_reply_probability,
     escape_user_text,
     get_video_duration,
+    is_bot_mentioned,
     is_low_signal_user_text,
     is_url_only_text,
     next_summary_run,
     now_local,
     should_reply_randomly,
+    strip_internal_tags,
     strip_tiktok_urls,
     strip_tiktok_urls_preserving_whitespace,
 )
@@ -286,3 +290,222 @@ def test_now_local_is_bot_tz():
     assert n.tzinfo is not None
     # Смещение должно совпадать с BOT_TZ (МСК = UTC+3)
     assert n.utcoffset() == datetime.now(BOT_TZ).utcoffset()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "АХАХАХХААХАХ",
+        "пхахахахах",
+        "hahahaha",
+        "ахахах бля",
+        "лол кек ржууу",
+    ],
+)
+def test_is_low_signal_user_text_rejects_pure_laughter(text):
+    assert is_low_signal_user_text(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "АХАХАХ ну ты выдал сегодня",
+        "Мой папа живёт в Питере",
+        "хата на окраине города",
+    ],
+)
+def test_is_low_signal_user_text_keeps_meaningful_sentences(text):
+    assert is_low_signal_user_text(text) is False
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ахаха",
+        "ахахах",
+        "хахаха",
+        "пхаха",
+        "бхаха",
+        "аххах",
+        "ахха",
+        "хах",
+        "бхах",
+        "пхах",
+        "пхпхпх",
+        "АХАХАХХААХАХ",
+        "пхахахахах",
+        "хохо",
+        "хохохо",
+        "хохох",
+        "охохо",
+        "пхохо",
+        "бхохо",
+        "хох",
+        "ржууу",
+        "лоллл",
+        "кеккк",
+        "hahahaha",
+        "ahahah",
+        "lmao",
+        "lmfao",
+        "xdd",
+    ],
+)
+def test_laughter_token_matches_valid_laughter(token):
+    assert utils._LAUGHTER_TOKEN_RE.fullmatch(token) is not None
+    assert is_low_signal_user_text(f"{token} {token} {token} {token}") is True
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "папа",
+        "папаха",
+        "папахах",
+        "баба",
+        "бабах",
+        "бабахах",
+        "хата",
+        "пах",
+        "ах",
+        "ха",
+        "аха",
+        "аааахххх",
+        "хххх",
+        "похохо",
+        "aha",
+    ],
+)
+def test_laughter_token_rejects_non_laughter_words(word):
+    assert utils._LAUGHTER_TOKEN_RE.fullmatch(word) is None
+    assert is_low_signal_user_text(f"{word} {word}", min_alnum=1) is False
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "аха" * 40 + "к",
+        "ахха" * 40 + "к",
+        "ахаха" * 40 + "к",
+        "аха" * 1000 + "к",
+        "пх" * 1000 + "к",
+        "хо" * 1000 + "к",
+        "aha" * 1000 + "x",
+    ],
+)
+def test_is_low_signal_user_text_no_redos_on_near_laughter(payload):
+    started = time.perf_counter()
+    assert utils._LAUGHTER_TOKEN_RE.fullmatch(payload) is None
+    assert is_low_signal_user_text(payload) is False
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.05
+
+
+def test_strip_internal_tags_preserves_fenced_python_and_yaml_indentation():
+    python_block = (
+        "Вот пример кода:\n"
+        "```python\n"
+        "def fetch(client):\n"
+        "    if client is not None:\n"
+        "        return (\n"
+        "            client\n"
+        "                .get('/api')\n"
+        "                .json()\n"
+        "        )\n"
+        "```\n\n"
+        "И конфиг:\n"
+        "```yaml\n"
+        "services:\n"
+        "    app:\n"
+        "        image: python:3.11\n"
+        "        env:\n"
+        "            DEBUG: 'true'\n"
+        "```"
+    )
+    assert strip_internal_tags(python_block) == python_block
+
+
+def test_strip_internal_tags_preserves_inline_code_whitespace_and_punctuation():
+    text = (
+        "Используй `a    b` и `x , y ; z` или ``foo   `   bar`` [#12] !"
+    )
+    assert (
+        strip_internal_tags(text)
+        == "Используй `a    b` и `x , y ; z` или ``foo   `   bar``!"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "obj\n    .method()",
+        "файл\n.env",
+        "строка\n    ; comment\n    ! bang\n    ? question",
+        "Открой .env и проверь",
+    ],
+)
+def test_strip_internal_tags_preserves_newlines_and_leading_punctuation(text):
+    assert strip_internal_tags(text) == text
+
+
+def test_strip_internal_tags_preserves_leading_punctuation_with_stripped_tag():
+    text = "Проверь [#12]\n    .method()\nфайл\n.env"
+    assert strip_internal_tags(text) == "Проверь\n    .method()\nфайл\n.env"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Привет [#12] , мир!", "Привет, мир!"),
+        ("Привет [#5] , как дела?", "Привет, как дела?"),
+        ("Привет [#12] мир", "Привет мир"),
+        (
+            "Из текущего чата, [#26] и [#27]. Ты написал про Helix.",
+            "Из текущего чата. Ты написал про Helix.",
+        ),
+        ("Привет <think>мысль</think> , мир!", "Привет, мир!"),
+        ("Привет <think>мысль</think> мир", "Привет мир"),
+        (
+            (
+                "<think>пример:\n```python\n    x = 1\n```\n</think>\n"
+                "Вот рабочий код [#12] :\n"
+                "```python\n"
+                "def f():\n"
+                "    if True:\n"
+                "        return 1\n"
+                "```"
+            ),
+            (
+                "Вот рабочий код:\n"
+                "```python\n"
+                "def f():\n"
+                "    if True:\n"
+                "        return 1\n"
+                "```"
+            ),
+        ),
+        ("Смотри, [#12] .env файл", "Смотри, .env файл"),
+        ("<|channel>thought\nсекрет<channel|>  Ответ<|im_end|>", "Ответ"),
+        ("Маркер \ufdd0 [#12] , ок", "Маркер \ufdd0, ок"),
+    ],
+)
+def test_strip_internal_tags_tidies_stripped_tag_gaps(raw, expected):
+    assert strip_internal_tags(raw) == expected
+
+
+def test_is_bot_mentioned_matches_bot_first_name():
+    update = SimpleNamespace(
+        message=SimpleNamespace(
+            text="Эй, ТестоБот, подскажи",
+            caption=None,
+            reply_to_message=None,
+        )
+    )
+    context = SimpleNamespace(
+        bot=SimpleNamespace(id=777, first_name="ТестоБот", username="test_bot")
+    )
+
+    mentioned, reason = is_bot_mentioned(update, context)
+    assert mentioned is True
+    assert reason == "ТестоБот"
+    assert not hasattr(utils, "get_bot_real_name")

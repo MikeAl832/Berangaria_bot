@@ -103,8 +103,8 @@ web_tool_max_per_turn: 6
 mem0_llm_model: "deepseek-flash"
 memory_verifier_provider: "gemini_decision"  # "gemini_decision" | "deepseek"
 memory_intake_gate_enabled: true
-memory_intake_threshold: 0.45
-memory_verify_threshold: 0.72
+memory_intake_threshold: 0.35
+memory_verify_threshold: 0.65
 memory_verify_privacy_threshold: 0.80
 memory_verify_key_threshold: 0.65
 memory_retrieval_rerank_enabled: true

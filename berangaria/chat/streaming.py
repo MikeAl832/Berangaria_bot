@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -17,8 +18,33 @@ logger = logging.getLogger(__name__)
 ContentCallback = Callable[[str], Awaitable[None]]
 
 
-def _safe_error_value(value: Any, *, max_chars: int) -> str:
-    """Keep provider identifiers useful without allowing multiline log injection."""
+_CLOSED_REASONING_RE = re.compile(
+    r"<\|channel>.*?<channel\|>|<think>.*?</think>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_UNCLOSED_REASONING_RE = re.compile(
+    r"(?:<\|channel>|<think>).*\Z",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_REASONING_OPEN_TAGS = ("<think>", "<|channel>")
+
+
+def _sanitize_preview_text(text: str) -> str:
+    """Strip internal tags and unclosed inline reasoning before previewing."""
+    if not text:
+        return ""
+    cleaned = _CLOSED_REASONING_RE.sub("", text)
+    cleaned = _UNCLOSED_REASONING_RE.sub("", cleaned)
+    tail_start = cleaned.rfind("<")
+    if tail_start != -1:
+        tail = cleaned[tail_start:].lower()
+        if any(tag.startswith(tail) for tag in _REASONING_OPEN_TAGS):
+            cleaned = cleaned[:tail_start]
+    return strip_internal_tags(cleaned)
+
+
+def _safe_error_value(value: Any, *, max_chars: int = 160) -> str:
+    """Compact one provider error field without allowing multiline log injection."""
     return " ".join(str(value or "unknown").split())[:max_chars]
 
 
@@ -82,8 +108,8 @@ def _merge_tool_call(target: dict[str, Any], delta: dict[str, Any]) -> None:
         function["arguments"] += function_delta["arguments"]
 
 
-def _provider_error_status(error: dict[str, Any]) -> int:
-    """Return a usable HTTP-equivalent status from an in-band SSE error."""
+def provider_error_status(error: dict[str, Any]) -> int:
+    """Return a usable HTTP-equivalent status from an in-band provider error."""
     try:
         status = int(error.get("code", 502))
     except (TypeError, ValueError):
@@ -192,7 +218,7 @@ async def stream_chat_completion(
                     len(tool_calls),
                 )
                 return StreamedCompletionResponse(
-                    status_code=_provider_error_status(provider_error),
+                    status_code=provider_error_status(provider_error),
                     headers=response_headers,
                     text=json.dumps(event, ensure_ascii=False),
                     data=event,
@@ -202,7 +228,7 @@ async def stream_chat_completion(
             if not choices:
                 continue
             choice = choices[0]
-            if choice.get("finish_reason"):
+            if choice.get("finish_reason") and str(finish_reason).lower() != "error":
                 finish_reason = choice["finish_reason"]
             delta = choice.get("delta") or {}
             if delta.get("role"):
@@ -233,6 +259,21 @@ async def stream_chat_completion(
                     {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
                 )
                 _merge_tool_call(target, tool_delta)
+
+        if str(finish_reason or "").lower() == "error":
+            generation_id = _safe_error_value(
+                response_meta.get("id")
+                or response_headers.get("x-generation-id")
+                or "unknown",
+                max_chars=96,
+            )
+            raise IncompleteSSEError(
+                "Chat completion SSE завершился с finish_reason='error'",
+                generation_id=generation_id,
+                event_count=event_count,
+                content_chars=sum(len(part) for part in content_parts),
+                tool_call_count=len(tool_calls),
+            )
 
         if not done_received and not finish_reason:
             generation_id = str(
@@ -280,14 +321,12 @@ class TelegramStreamPreview:
         update,
         context,
         *,
-        mentioned: bool,
         status_message=None,
         interval_seconds: float = 0.8,
         min_chars: int = 12,
     ) -> None:
         self.update = update
         self.context = context
-        self.mentioned = mentioned
         self.status_message = status_message
         self.interval_seconds = max(0.0, interval_seconds)
         self.min_chars = max(1, min_chars)
@@ -306,11 +345,10 @@ class TelegramStreamPreview:
     async def publish(self, full_text: str) -> None:
         if self.disabled or not full_text:
             return
-        # Служебные теги вычищаются только из финального ответа, поэтому в
-        # превью пользователь наблюдал, как «печатаются» [#26] и
-        # [Context from memory: ...]. Полную очистку финала здесь применять
-        # нельзя — срез точки и правило молчания относятся к готовому ответу.
-        preview = self._bounded(strip_internal_tags(full_text))
+        # Служебные теги и незакрытые inline-блоки рассуждений (<think>,
+        # <|channel>) не должны попадать в превью: полную очистку финала здесь
+        # применять нельзя — срез точки и правило молчания относятся к готовому ответу.
+        preview = self._bounded(_sanitize_preview_text(full_text))
         if not preview:
             return
         if not self.last_text and len(preview) < self.min_chars:

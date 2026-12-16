@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from berangaria.analytics import store as analytics_store
-from berangaria.config import TIMEZONE_NAME
+from berangaria.config import BOT_TZ, TIMEZONE_NAME
 
 PERIOD_LABELS = {
     "24h": "24 часа",
@@ -27,6 +26,11 @@ _WEEKDAYS = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
 def _name(value: str) -> str:
     return " ".join((value or "Без имени").split())[:40]
+
+
+def _error_message(value: str, *, max_chars: int = 120) -> str:
+    cleaned = " ".join((value or "").split())
+    return cleaned[:max_chars] if cleaned else "(без описания)"
 
 
 def _integer(value: int) -> str:
@@ -51,7 +55,7 @@ def _rank(rows: list[dict], *, cost: bool = False, empty: str = "пока пус
 def _tracking_label(timestamp: float | None) -> str:
     if timestamp is None:
         return "Статистика начнёт собираться после обновления бота."
-    local = datetime.fromtimestamp(timestamp, ZoneInfo(TIMEZONE_NAME))
+    local = datetime.fromtimestamp(timestamp, BOT_TZ)
     return f"Собирается с {local:%d.%m.%Y %H:%M} ({TIMEZONE_NAME})."
 
 
@@ -158,11 +162,10 @@ def _render_errors(period: str) -> str:
         body = "Критических ошибок не зафиксировано."
     else:
         lines = []
-        timezone = ZoneInfo(TIMEZONE_NAME)
         for alert in alerts:
-            when = datetime.fromtimestamp(alert["occurred_at"], timezone)
+            when = datetime.fromtimestamp(alert["occurred_at"], BOT_TZ)
             repeated = f" ×{alert['count']}" if alert["count"] > 1 else ""
-            message = _name(alert["message"][:120])
+            message = _error_message(alert.get("message") or "")
             lines.append(f"• {when:%d.%m %H:%M} [{alert['category']}]{repeated}\n  {message}")
         body = "\n".join(lines)
     return f"⚠️ Ошибки · {PERIOD_LABELS[period]}\n\n{body}"
@@ -178,8 +181,8 @@ def render_dashboard(page: str = "overview", period: str = "7d") -> tuple[str, I
         "errors": _render_errors,
     }
     text = renderers[page](period)
-    started = analytics_store.get_tracking_started_at()
     if page == "overview":
+        started = analytics_store.get_tracking_started_at()
         text += f"\n\n{_tracking_label(started)}"
     return text, dashboard_keyboard(page, period)
 

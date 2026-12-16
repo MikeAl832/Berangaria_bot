@@ -56,8 +56,6 @@ from berangaria.chat.handlers import (
 )
 from berangaria.core.utils import now_local, next_summary_run
 
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -155,7 +153,7 @@ async def periodic_summarization(bot=None):
             await run_scheduled_summarization_slot()
 
             # Чистим данные чатов, неактивных больше 72 часов (предотвращает рост словарей в памяти)
-            removed = state.cleanup_old_chats(max_age_hours=72)
+            removed = await state.cleanup_old_chats(max_age_hours=72)
             if removed > 0:
                 logger.info(f"🧹 [green]Очищено {removed} неактивных чатов[/]")
 

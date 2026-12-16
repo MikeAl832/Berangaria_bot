@@ -465,10 +465,16 @@ class GeminiDecisionMemoryVerifier:
                 false_description="Fleeting mood, one-off errand, short-term plan, wish, or temporary status.",
             ),
             "is_sincere_and_clear": noul_question(
-                "Is the author's statement sincere and literal, without sarcasm, irony, joking "
-                "exaggeration, guesswork, or an unanswered question?",
-                true_description="Literal, unambiguous statement meant seriously.",
-                false_description="Sarcastic, ironic, playful banter, hypothetical, or uncertain.",
+                "Is the author's claim itself sincere and plausible rather than obvious sarcasm, "
+                "absurd bragging, irony, guesswork, or an unanswered question? Note: playful or "
+                "joking banter in preceding context messages does NOT make a straightforward, "
+                "realistic self-statement insincere.",
+                true_description=(
+                    "Realistic, straightforward statement meant seriously even in casual chat."
+                ),
+                false_description=(
+                    "Clearly sarcastic, absurd/impossible, joking hyperbole, hypothetical, or uncertain."
+                ),
             ),
             "is_supported": noul_question(
                 "Does the author's message (with the optional context) accurately and completely "
@@ -878,6 +884,34 @@ async def _rollback_staged_writes(
         )
 
 
+_CANCEL_ROLLBACK_TIMEOUT_SECONDS = 5.0
+
+
+async def _cleanup_uncommitted_mem0(
+    staged: list[_StagedMemoryWrite],
+    store: ApprovedFactStore,
+    source: state.MemorySourceRecord,
+    *,
+    untracked_save: bool = False,
+) -> None:
+    """Откатывает staged-записи и при незавершённом save сверяет Mem0 через reconcile."""
+    errors: list[str] = []
+    if staged:
+        try:
+            await _rollback_staged_writes(staged, store)
+        except Exception as exc:
+            errors.append(str(exc))
+    if untracked_save:
+        reconcile = getattr(store, "reconcile", None)
+        if reconcile is not None:
+            try:
+                await reconcile(source)
+            except Exception as exc:
+                errors.append(str(exc))
+    if errors:
+        raise MemoryTransientError("; ".join(errors)[:300])
+
+
 async def _process_pending_memory(
     extractor: MemoryExtractor | None = None,
     verifier: MemoryVerifier | None = None,
@@ -885,6 +919,7 @@ async def _process_pending_memory(
     *,
     intake_gate: MemoryIntakeGate | None = None,
     limit: int = MEMORY_QUEUE_BATCH_SIZE,
+    ignore_backoff: bool = False,
 ) -> MemoryProcessReport:
     """Обрабатывает FIFO-очередь, сохраняя только прошедшие проверки факты."""
     if store is None and memory_store.memory is None:
@@ -901,18 +936,57 @@ async def _process_pending_memory(
     store = store or Mem0ApprovedFactStore()
 
     processed = approved = discarded = retried = dead_lettered = 0
+    failed_scopes: set[str] = set()
     bounded_limit = max(1, min(int(limit), 100))
     for _ in range(bounded_limit):
-        claimed = state.claim_memory_sources(1)
+        claimed = state.claim_memory_sources(
+            1,
+            exclude_scopes=failed_scopes,
+            ignore_backoff=ignore_backoff,
+        )
         if not claimed:
             break
         source = claimed[0]
         processed += 1
+        reconcile = getattr(store, "reconcile", None)
+        needs_initial_reconcile = source.attempts > 1 or source.needs_reconcile
+        # Mem0 считается чистым только если начальный reconcile не требовался
+        # либо подтверждённо завершился, и в текущей попытке ещё не было
+        # неоткаченных мутаций Mem0.
+        mem0_clean = not (needs_initial_reconcile and reconcile is not None)
+        staged: list[_StagedMemoryWrite] = []
+        untracked_save = False
+        in_flight_mutation = False
         try:
-            if source.attempts > 1:
-                reconcile = getattr(store, "reconcile", None)
+            if source.attempts > state.MEMORY_SOURCE_MAX_ATTEMPTS:
+                # Обычные попытки уже исчерпаны; источник ждёт только
+                # подтверждённой очистки Mem0 перед переводом в dead-letter.
                 if reconcile is not None:
                     await reconcile(source)
+                mem0_clean = True
+                reason = (
+                    source.last_error
+                    or "превышен лимит попыток после очистки Mem0"
+                )
+                state.fail_memory_source(
+                    source.id,
+                    reason,
+                    allow_dead_letter=True,
+                    needs_reconcile=False,
+                )
+                dead_lettered += 1
+                logger.error(
+                    "Память: источник отправлен в dead-letter после очистки Mem0 "
+                    "(source_id=%s, reason=%s)",
+                    source.id,
+                    reason[:200],
+                )
+                continue
+
+            if needs_initial_reconcile and reconcile is not None:
+                await reconcile(source)
+                mem0_clean = True
+
             if intake_gate is not None:
                 should_extract, intake_reason = await intake_gate.should_extract(source)
                 if not should_extract:
@@ -981,23 +1055,29 @@ async def _process_pending_memory(
                         str(exc),
                     )
 
-            staged: list[_StagedMemoryWrite] = []
             try:
                 for verified in verified_facts:
                     previous = state.get_memory_fact(
                         source.scope, source.author_id, verified.fact_key
                     )
+                    mem0_clean = False
                     if previous:
                         staged.append(
                             _StagedMemoryWrite(verified, previous, previous.mem0_id)
                         )
+                        in_flight_mutation = True
                         mem0_id = await store.replace(previous.mem0_id, source, verified)
+                        in_flight_mutation = False
                         if mem0_id != previous.mem0_id:
                             raise MemoryTransientError(
                                 "Mem0 replace изменил идентификатор существующего факта"
                             )
                     else:
+                        untracked_save = True
+                        in_flight_mutation = True
                         mem0_id = await store.save(source, verified)
+                        in_flight_mutation = False
+                        untracked_save = False
                         staged.append(_StagedMemoryWrite(verified, None, mem0_id))
 
                 writes = [
@@ -1018,10 +1098,19 @@ async def _process_pending_memory(
                     state.commit_memory_facts(writes, complete_source_id=source.id)
                 else:
                     state.complete_memory_source(source.id)
+                mem0_clean = True
             except Exception as exc:
+                in_flight_mutation = False
                 try:
-                    await _rollback_staged_writes(staged, store)
+                    await _cleanup_uncommitted_mem0(
+                        staged,
+                        store,
+                        source,
+                        untracked_save=untracked_save,
+                    )
+                    mem0_clean = True
                 except Exception as rollback_exc:
+                    mem0_clean = False
                     raise MemoryTransientError(
                         f"source-транзакция: {exc}; rollback: {rollback_exc}"
                     ) from rollback_exc
@@ -1037,12 +1126,42 @@ async def _process_pending_memory(
                     write.fact.fact_key,
                     write.fact.reason,
                 )
+        except asyncio.CancelledError:
+            if staged or untracked_save:
+                try:
+                    await asyncio.wait_for(
+                        _cleanup_uncommitted_mem0(
+                            staged,
+                            store,
+                            source,
+                            untracked_save=untracked_save,
+                        ),
+                        timeout=_CANCEL_ROLLBACK_TIMEOUT_SECONDS,
+                    )
+                    # Если отмена пришлась прямо на await store.save/replace,
+                    # фоновый поток asyncio.to_thread может дописать запись чуть
+                    # позже — оставляем needs_reconcile=True для следующей попытки.
+                    mem0_clean = not in_flight_mutation
+                except BaseException as cleanup_exc:
+                    mem0_clean = False
+                    logger.warning(
+                        "Память: не удалось откатить Mem0 при отмене "
+                        "(source_id=%s): %s",
+                        source.id,
+                        cleanup_exc,
+                    )
+            state.requeue_cancelled_memory_source(
+                source.id,
+                needs_reconcile=not mem0_clean,
+            )
+            raise
         except Exception as exc:
-            if isinstance(exc, MemoryCandidateRejected):
-                state.complete_memory_source(source.id)
-                discarded += 1
-                continue
-            terminal = state.fail_memory_source(source.id, str(exc))
+            terminal = state.fail_memory_source(
+                source.id,
+                str(exc),
+                allow_dead_letter=mem0_clean,
+                needs_reconcile=not mem0_clean,
+            )
             if terminal:
                 dead_lettered += 1
                 logger.error(
@@ -1053,15 +1172,18 @@ async def _process_pending_memory(
                 )
             else:
                 retried += 1
+                # Блокируем до конца прохода только проблемную область:
+                # более новое сообщение в ней не должно обогнать старое, но
+                # остальные области продолжают обрабатываться.
+                failed_scopes.add(source.scope)
                 logger.warning(
                     "Память: источник возвращён в очередь "
-                    "(source_id=%s, reason=%s)",
+                    "(source_id=%s, scope=%s, mem0_clean=%s, reason=%s)",
                     source.id,
+                    source.scope,
+                    mem0_clean,
                     str(exc)[:200],
                 )
-                # Более новое сообщение не должно обогнать старое и затем быть
-                # перезаписано его запоздавшим retry.
-                break
 
     return MemoryProcessReport(
         processed=processed,
@@ -1079,6 +1201,7 @@ async def process_pending_memory(
     *,
     intake_gate: MemoryIntakeGate | None = None,
     limit: int = MEMORY_QUEUE_BATCH_SIZE,
+    ignore_backoff: bool = False,
 ) -> MemoryProcessReport:
     """Сериализует обработку очереди, сохраняя FIFO-порядок конфликтов."""
     async with _processing_lock:
@@ -1088,6 +1211,7 @@ async def process_pending_memory(
             store,
             intake_gate=intake_gate,
             limit=limit,
+            ignore_backoff=ignore_backoff,
         )
 
 
@@ -1171,7 +1295,7 @@ async def _run_memory_worker() -> None:
     limit = MEMORY_QUEUE_BATCH_SIZE
     while True:
         report = await process_pending_memory(limit=limit)
-        if report.processed < limit or report.retried or report.dead_lettered:
+        if report.processed < limit or report.retried >= report.processed:
             return
 
 
@@ -1180,5 +1304,25 @@ async def wait_for_memory_worker() -> None:
     global _worker_task
     task = _worker_task
     if task is not None and not task.done():
-        await asyncio.gather(task, return_exceptions=True)
-    _worker_task = None
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        task, timeout=_CANCEL_ROLLBACK_TIMEOUT_SECONDS
+                    )
+                except BaseException:
+                    pass
+                raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
+            pass
+        finally:
+            if _worker_task is task:
+                _worker_task = None
+    elif _worker_task is task:
+        _worker_task = None

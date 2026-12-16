@@ -4,9 +4,12 @@ import logging
 
 import pytest
 
+from berangaria.chat import llm_client
 from berangaria.chat.streaming import (
     IncompleteSSEError,
     TelegramStreamPreview,
+    _safe_error_value,
+    provider_error_status,
     stream_chat_completion,
 )
 
@@ -394,7 +397,7 @@ class _Context:
 def test_private_preview_uses_native_draft_and_minimum_length():
     update, context = _Update("private"), _Context()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, interval_seconds=0, min_chars=5,
+        update, context, interval_seconds=0, min_chars=5,
     )
 
     asyncio.run(preview.publish("При"))
@@ -411,7 +414,7 @@ def test_private_preview_uses_native_draft_and_minimum_length():
 def test_direct_group_turn_waits_for_final_delivery():
     update, context = _Update("supergroup"), _Context()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, interval_seconds=0, min_chars=1,
+        update, context, interval_seconds=0, min_chars=1,
     )
 
     asyncio.run(preview.publish("Первый кусок"))
@@ -424,7 +427,7 @@ def test_direct_group_turn_waits_for_final_delivery():
 def test_ambient_group_turn_does_not_create_preview_message():
     update, context = _Update("supergroup"), _Context()
     preview = TelegramStreamPreview(
-        update, context, mentioned=False, interval_seconds=0, min_chars=1,
+        update, context, interval_seconds=0, min_chars=1,
     )
 
     asyncio.run(preview.publish("Незаметный ambient ответ"))
@@ -443,7 +446,7 @@ def test_group_status_message_is_not_turned_into_a_preview():
     update, context = _Update("supergroup"), _Context()
     status = _StatusMessage()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, status_message=status,
+        update, context, status_message=status,
         interval_seconds=0, min_chars=1,
     )
 
@@ -458,7 +461,7 @@ def test_private_status_message_still_receives_preview():
     update, context = _Update("private"), _Context()
     status = _StatusMessage()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, status_message=status,
+        update, context, status_message=status,
         interval_seconds=0, min_chars=1,
     )
 
@@ -471,7 +474,7 @@ def test_preview_strips_internal_handles_and_memory_tag():
     """Пользователь не должен видеть, как «печатаются» служебные теги."""
     update, context = _Update("private"), _Context()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, interval_seconds=0, min_chars=1,
+        update, context, interval_seconds=0, min_chars=1,
     )
 
     asyncio.run(preview.publish("Как ты писал в [#26], я помню [Context from memory: X]"))
@@ -484,9 +487,140 @@ def test_preview_strips_internal_handles_and_memory_tag():
 def test_preview_skips_update_that_is_only_internal_tags():
     update, context = _Update("private"), _Context()
     preview = TelegramStreamPreview(
-        update, context, mentioned=True, interval_seconds=0, min_chars=1,
+        update, context, interval_seconds=0, min_chars=1,
     )
 
     asyncio.run(preview.publish("[#26]"))
 
     assert context.bot.drafts == []
+
+
+def test_preview_suppresses_unclosed_think_and_channel_blocks():
+    update, context = _Update("private"), _Context()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("<think>секретные рассуждения модели"))
+    asyncio.run(preview.publish("<THINK>другие рассуждения\nвторая строка"))
+    asyncio.run(preview.publish("<|channel>thought\nвнутренний канал"))
+    asyncio.run(preview.publish("<|CHANNEL>thought\nвнутренний канал<|im_end|>утечка"))
+    assert context.bot.drafts == []
+
+    asyncio.run(preview.publish("<think>секрет</think>Настоящий ответ"))
+    assert context.bot.drafts[-1]["text"] == "Настоящий ответ"
+    assert all("секрет" not in d["text"] for d in context.bot.drafts)
+
+    asyncio.run(preview.publish("Начало ответа <think>хвост мыслей"))
+    assert context.bot.drafts[-1]["text"] == "Начало ответа"
+
+    asyncio.run(preview.publish("Продолжение <|channel>тайна<|foo|>утечка"))
+    assert context.bot.drafts[-1]["text"] == "Продолжение"
+
+
+def test_preview_suppresses_partial_opening_reasoning_tag_at_tail():
+    update, context = _Update("private"), _Context()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("<"))
+    asyncio.run(preview.publish("<think"))
+    asyncio.run(preview.publish("<|chan"))
+    assert context.bot.drafts == []
+
+    asyncio.run(preview.publish("Привет <th"))
+    assert context.bot.drafts[-1]["text"] == "Привет"
+
+    asyncio.run(preview.publish("Привет мир <|ch"))
+    assert context.bot.drafts[-1]["text"] == "Привет мир"
+
+    asyncio.run(preview.publish("2 < 3 и всё ок"))
+    assert context.bot.drafts[-1]["text"] == "2 < 3 и всё ок"
+
+
+def test_private_status_message_does_not_leak_unclosed_reasoning():
+    update, context = _Update("private"), _Context()
+    status = _StatusMessage()
+    preview = TelegramStreamPreview(
+        update, context, status_message=status,
+        interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("<think>черновик рассуждений"))
+    asyncio.run(preview.publish("<|channel>thought\nчерновик"))
+    assert status.edits == []
+
+    asyncio.run(preview.publish("<THINK>черновик</THINK>Готовый ответ"))
+    assert status.edits == ["Готовый ответ"]
+
+
+def test_stream_rejects_finish_reason_error_without_error_dict():
+    response = _StreamResponse([
+        _event({
+            "id": "gen-finish-err-1",
+            "choices": [{"delta": {"content": "обрезанный ответ"}}],
+        }),
+        _event({
+            "id": "gen-finish-err-1",
+            "choices": [{"delta": {}, "finish_reason": "error"}],
+        }),
+        "data: [DONE]",
+    ])
+
+    with pytest.raises(IncompleteSSEError, match="finish_reason='error'") as captured:
+        asyncio.run(stream_chat_completion(
+            _Client(response),
+            "https://api.example/chat",
+            payload={},
+            headers={},
+        ))
+
+    assert captured.value.generation_id == "gen-finish-err-1"
+    assert captured.value.event_count == 2
+    assert captured.value.content_chars == len("обрезанный ответ")
+    assert captured.value.tool_call_count == 0
+
+
+def test_stream_rejects_finish_reason_error_with_partial_tool_call():
+    response = _StreamResponse([
+        _event({
+            "id": "gen-finish-err-tool",
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_cut",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query":'},
+                    }],
+                },
+                "finish_reason": "error",
+            }],
+        }),
+        "data: [DONE]",
+    ])
+
+    with pytest.raises(IncompleteSSEError, match="finish_reason='error'") as captured:
+        asyncio.run(stream_chat_completion(
+            _Client(response),
+            "https://api.example/chat",
+            payload={},
+            headers={},
+        ))
+
+    assert captured.value.generation_id == "gen-finish-err-tool"
+    assert captured.value.tool_call_count == 1
+
+
+def test_shared_error_helpers_deduplicated_and_clamped():
+    assert llm_client._safe_error_value is _safe_error_value
+    assert _safe_error_value("line1\n  line2\t" + "x" * 200) == (
+        "line1 line2 " + "x" * 148
+    )
+    assert _safe_error_value(None) == "unknown"
+    assert provider_error_status({"code": 429}) == 429
+    assert provider_error_status({"code": 200}) == 502
+    assert provider_error_status({"code": 700}) == 502
+    assert provider_error_status({"code": "bad"}) == 502
+    assert provider_error_status({}) == 502

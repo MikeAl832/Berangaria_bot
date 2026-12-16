@@ -1,3 +1,5 @@
+import pytest
+
 from berangaria.chat.history_mutations import (
     apply_user_message_delete,
     apply_user_message_edit,
@@ -178,3 +180,51 @@ def test_sent_burst_bubble_is_frozen_before_rewrite():
     ) == "frozen"
     assert history[0]["telegram_messages"] == before
     assert history[0]["content"] == "первый\nвторой\nтретий"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        r"\1",
+        r"\g<0>",
+        r"\x",
+        r"C:\new\test",
+    ],
+)
+def test_edit_preserves_literal_backslashes_and_regex_escapes(payload):
+    history = [{
+        "role": "user",
+        "content": "[Owner: Миша] [Time: 01:00] [Message: старый текст]",
+        "mid": 10,
+        "provider_sent": False,
+        "telegram_messages": [{"mid": 10, "text": "старый текст"}],
+    }]
+
+    assert apply_user_message_edit(
+        history, message_id=10, new_text=payload, is_group=True
+    ) == "updated"
+    assert history[0]["telegram_messages"][0]["text"] == payload
+    assert history[0]["content"] == (
+        f"[Owner: Миша] [Time: 01:00] [Message: {payload}]"
+    )
+
+
+def test_delete_from_merged_buffer_preserves_backslashes_in_remaining_text():
+    remaining = r"C:\new\test \1 \g<0> \x"
+    history = [{
+        "role": "user",
+        "content": f"[Owner: Миша] [Time: 01:00] [Message: first\n{remaining}]",
+        "mid": 11,
+        "provider_sent": False,
+        "telegram_messages": [
+            {"mid": 10, "text": "first"},
+            {"mid": 11, "text": remaining},
+        ],
+    }]
+
+    assert apply_user_message_delete(
+        history, message_id=10, is_group=True
+    ) == "updated"
+    assert history[0]["content"] == (
+        f"[Owner: Миша] [Time: 01:00] [Message: {remaining}]"
+    )

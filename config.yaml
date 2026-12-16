@@ -54,7 +54,7 @@
 "mem0_llm_model": "deepseek-flash"       # Модель DeepSeek для extractor/verifier памяти
 "memory_verifier_provider": "gemini_decision"  # "gemini_decision" | "deepseek"
 "memory_intake_gate_enabled": true       # Отсеивать бытовой шум через gemini-decision-1 до extractor'а
-"memory_intake_threshold": 0.45          # Порог вероятности для запуска DeepSeek extractor'а
+"memory_intake_threshold": 0.35          # Порог вероятности для запуска DeepSeek extractor'а
 "memory_verify_threshold": 0.65          # Порог вероятности по критериям качества памяти
 "memory_verify_privacy_threshold": 0.80  # Порог вероятности безопасности (нет секретов/документов/медицины)
 "memory_verify_key_threshold": 0.65      # Порог уверенности переиспользования существующего fact_key
