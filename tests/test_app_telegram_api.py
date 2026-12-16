@@ -119,6 +119,37 @@ def test_access_callback_handler_is_registered(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("callback_attr", "sample_data"),
+    [
+        ("dashboard_callback", "dashboard:overview:7d"),
+        ("access_callback", "access:view:users:0"),
+        ("top_callback", "top:7d:messages"),
+        ("clear_callback", "clear:confirm:42"),
+        ("random_callback", "random:set:15"),
+        ("stats_callback", "stats:refresh"),
+        ("health_callback", "health:refresh"),
+        ("addpack_callback", "addpack:cancel:MyPack"),
+    ],
+)
+def test_all_gui_callback_handlers_are_registered_with_expected_patterns(
+    callback_attr, sample_data
+):
+    app = main.build_telegram_application()
+    main.register_handlers(app)
+    expected_callback = getattr(main, callback_attr)
+
+    matching = [
+        handler
+        for handler in _handlers(app)
+        if isinstance(handler, CallbackQueryHandler)
+        and handler.callback is expected_callback
+    ]
+    assert len(matching) == 1
+    assert matching[0].pattern is not None
+    assert matching[0].pattern.search(sample_data) is not None
+
+
 def test_build_application_uses_cloud_defaults_without_override(monkeypatch):
 
     app = main.build_telegram_application()
@@ -231,6 +262,40 @@ def test_post_init_registers_scoped_bot_commands_and_survives_scope_failure(
         "addpack",
     ]
     assert "Не удалось зарегистрировать меню команд (owner)" in caplog.text
+
+
+def test_post_init_sets_menu_button_commands_and_handles_failure(caplog):
+    from types import SimpleNamespace
+
+    from telegram import MenuButtonCommands
+
+    recorded_buttons = []
+
+    async def fake_set_menu_button(*, menu_button=None):
+        recorded_buttons.append(menu_button)
+
+    fake_bot = SimpleNamespace(
+        _bot_user=SimpleNamespace(id=999),
+        get_updates=None,
+        set_my_commands=None,
+        set_chat_menu_button=fake_set_menu_button,
+    )
+    asyncio.run(main._telegram_post_init(SimpleNamespace(bot=fake_bot)))
+    assert len(recorded_buttons) == 1
+    assert isinstance(recorded_buttons[0], MenuButtonCommands)
+
+    async def failing_set_menu_button(*, menu_button=None):
+        raise RuntimeError("menu button rejected")
+
+    failing_bot = SimpleNamespace(
+        _bot_user=SimpleNamespace(id=999),
+        get_updates=None,
+        set_my_commands=None,
+        set_chat_menu_button=failing_set_menu_button,
+    )
+    with caplog.at_level("WARNING"):
+        asyncio.run(main._telegram_post_init(SimpleNamespace(bot=failing_bot)))
+    assert "Не удалось установить кнопку меню команд" in caplog.text
 
 
 def test_sync_stickers_on_start_passes_learned_stickers_in_incremental_and_migration(

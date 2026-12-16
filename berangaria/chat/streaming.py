@@ -10,7 +10,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+
 from berangaria.chat.chat_actions import effective_message_thread_id
+from berangaria.chat.reply_formatting import (
+    is_parse_error,
+    markdown_to_html,
+    strip_markdown,
+)
 from berangaria.core.utils import strip_internal_tags
 
 logger = logging.getLogger(__name__)
@@ -331,6 +339,35 @@ async def stream_chat_completion(
         )
 
 
+_PERMANENT_DRAFT_ERROR_MARKERS = (
+    "not found",
+    "unknown method",
+    "not supported",
+    "not available",
+    "private chat",
+    "bot was blocked",
+    "user is deactivated",
+    "forbidden",
+    "draft_id",
+)
+
+
+def _is_not_modified_error(exc: BaseException) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
+def _is_permanent_draft_error(exc: BaseException) -> bool:
+    """True when Telegram permanently rejected drafts/edits rather than markup."""
+    if is_parse_error(exc):
+        return False
+    text = str(exc).lower()
+    return any(marker in text for marker in _PERMANENT_DRAFT_ERROR_MARKERS)
+
+
+def _fits_telegram_limit(text: str, limit: int = 4096) -> bool:
+    return len(text.encode("utf-16-le")) // 2 <= limit
+
+
 class TelegramStreamPreview:
     """Publish private-chat drafts without persisting them in chat history."""
 
@@ -357,14 +394,125 @@ class TelegramStreamPreview:
         self.last_update = 0.0
         self.last_text = ""
         self.disabled = False
-        message_id = getattr(update.message, "message_id", 1) or 1
+        self._thinking_sent = False
+        message_id = getattr(getattr(update, "message", None), "message_id", 1) or 1
         self.draft_id = int(message_id)
+
+    def _is_private_chat(self) -> bool:
+        chat = getattr(self.update, "effective_chat", None)
+        return getattr(chat, "type", None) == "private"
 
     @staticmethod
     def _bounded(text: str) -> str:
         if len(text) <= 4096:
             return text
         return "…" + text[-4095:]
+
+    async def start_thinking(self) -> None:
+        """Send Bot API 10.0 empty draft ('Thinking...') in private chats only."""
+        if (
+            self.disabled
+            or self._thinking_sent
+            or self.status_message is not None
+            or self.last_text
+            or not self._is_private_chat()
+        ):
+            return
+        chat_id = getattr(getattr(self.update, "effective_chat", None), "id", None)
+        bot = getattr(self.context, "bot", None)
+        if chat_id is None or bot is None or not hasattr(bot, "send_message_draft"):
+            return
+
+        kwargs: dict[str, Any] = {
+            "chat_id": chat_id,
+            "draft_id": self.draft_id,
+            "text": "",
+        }
+        thread_id = effective_message_thread_id(getattr(self.update, "message", None))
+        if thread_id is not None:
+            kwargs["message_thread_id"] = thread_id
+
+        self._thinking_sent = True
+        try:
+            await bot.send_message_draft(**kwargs)
+        except BadRequest as exc:
+            if _is_permanent_draft_error(exc):
+                logger.warning(
+                    "Telegram streaming preview отключён для текущего хода: %s", exc
+                )
+                self.disabled = True
+            else:
+                logger.debug(
+                    "Telegram thinking draft отклонён, продолжаю обычные превью: %s",
+                    exc,
+                )
+        except Exception as exc:
+            logger.debug("Не удалось отправить Telegram thinking draft: %s", exc)
+
+    async def _edit_status_message(
+        self, html_text: str, plain_text: str
+    ) -> str | None:
+        if html_text and _fits_telegram_limit(html_text):
+            try:
+                await self.status_message.edit_text(
+                    html_text, parse_mode=ParseMode.HTML
+                )
+                return html_text
+            except (BadRequest, TypeError) as exc:
+                if isinstance(exc, BadRequest) and _is_not_modified_error(exc):
+                    return html_text
+                if isinstance(exc, BadRequest) and _is_permanent_draft_error(exc):
+                    raise
+                logger.debug(
+                    "Streaming HTML status edit failed, falling back to plain text: %s",
+                    exc,
+                )
+            except Exception as exc:
+                if _is_not_modified_error(exc):
+                    return html_text
+                raise
+
+        if not plain_text.strip():
+            return None
+        try:
+            await self.status_message.edit_text(plain_text)
+        except Exception as exc:
+            if not _is_not_modified_error(exc):
+                raise
+        return plain_text
+
+    async def _send_draft(self, html_text: str, plain_text: str) -> bool:
+        base_kwargs: dict[str, Any] = {
+            "chat_id": self.update.effective_chat.id,
+            "draft_id": self.draft_id,
+        }
+        thread_id = effective_message_thread_id(getattr(self.update, "message", None))
+        if thread_id is not None:
+            base_kwargs["message_thread_id"] = thread_id
+
+        if html_text and _fits_telegram_limit(html_text):
+            try:
+                await self.context.bot.send_message_draft(
+                    **base_kwargs,
+                    text=html_text,
+                    parse_mode=ParseMode.HTML,
+                )
+                return True
+            except (BadRequest, TypeError) as exc:
+                if isinstance(exc, BadRequest) and _is_permanent_draft_error(exc):
+                    raise
+                logger.debug(
+                    "Streaming HTML draft failed, falling back to plain text: %s",
+                    exc,
+                )
+
+        if not plain_text.strip():
+            return False
+        await self.context.bot.send_message_draft(
+            **base_kwargs,
+            text=plain_text,
+        )
+        return True
 
     async def publish(self, full_text: str) -> None:
         if self.disabled or not full_text:
@@ -383,29 +531,25 @@ class TelegramStreamPreview:
         if preview == self.last_text:
             return
 
-        is_private = self.update.effective_chat.type == "private"
+        html_preview = markdown_to_html(preview)
+        plain_preview = self._bounded(strip_markdown(preview))
+
+        is_private = self._is_private_chat()
         try:
             # status_message в группе — обычное сообщение чата: переписывать его
             # кусками ответа значит завести ровно то персистентное превью,
             # которое запрещено для групп (см. ветку else ниже).
             if self.status_message is not None and is_private:
-                try:
-                    await self.status_message.edit_text(preview)
-                except Exception as exc:
-                    if "message is not modified" not in str(exc).lower():
-                        raise
+                sent_text = await self._edit_status_message(
+                    html_preview, plain_preview
+                )
+                if sent_text is None:
+                    return
                 if self.turn is not None:
-                    self.turn.status_text = preview
+                    self.turn.status_text = sent_text
             elif is_private:
-                kwargs = {
-                    "chat_id": self.update.effective_chat.id,
-                    "draft_id": self.draft_id,
-                    "text": preview,
-                }
-                thread_id = effective_message_thread_id(self.update.message)
-                if thread_id is not None:
-                    kwargs["message_thread_id"] = thread_id
-                await self.context.bot.send_message_draft(**kwargs)
+                if not await self._send_draft(html_preview, plain_preview):
+                    return
             else:
                 # A timed-out group send may still have reached Telegram without
                 # returning its message ID. It cannot then be edited or deleted and

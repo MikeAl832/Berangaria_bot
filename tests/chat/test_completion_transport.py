@@ -3,6 +3,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
 
 from berangaria.chat.completion_transport import CompletionRuntime, request_completion
 from berangaria.chat.streaming import IncompleteSSEError
@@ -159,3 +161,159 @@ def test_nonstreaming_in_band_error_clamps_invalid_status_to_502(raw_code):
     ))
 
     assert result.status_code == 502
+
+
+def _chat_runtime(chat_type: str, bot: object, stream_callback):
+    update = SimpleNamespace(
+        message=SimpleNamespace(message_id=17, message_thread_id=None),
+        effective_chat=SimpleNamespace(id=555, type=chat_type),
+    )
+    return CompletionRuntime(
+        update=update,
+        context=SimpleNamespace(bot=bot),
+        api_url="https://openrouter.test/chat/completions",
+        streaming_enabled=True,
+        update_interval_seconds=0.0,
+        preview_min_chars=1,
+        stream_chat_completion=stream_callback,
+    )
+
+
+def test_private_streaming_starts_thinking_draft_before_stream_and_formats_html():
+    events: list[str] = []
+
+    class _DraftBot:
+        def __init__(self):
+            self.drafts = []
+
+        async def send_message_draft(self, **kwargs):
+            events.append(f"draft:{kwargs['text']}")
+            self.drafts.append(kwargs)
+
+    bot = _DraftBot()
+    expected = _JsonResponse({"choices": []})
+
+    async def fake_stream(client, url, *, payload, headers, on_content):
+        events.append("stream_start")
+        await on_content("**Готово** `ok`")
+        return expected
+
+    result = asyncio.run(request_completion(
+        _Client(object()),
+        {"model": "test"},
+        {},
+        SimpleNamespace(status_message=None),
+        _chat_runtime("private", bot, fake_stream),
+    ))
+
+    assert result is expected
+    assert events == ["draft:", "stream_start", "draft:<b>Готово</b> <code>ok</code>"]
+    assert bot.drafts == [
+        {"chat_id": 555, "draft_id": 17, "text": ""},
+        {
+            "chat_id": 555,
+            "draft_id": 17,
+            "text": "<b>Готово</b> <code>ok</code>",
+            "parse_mode": ParseMode.HTML,
+        },
+    ]
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup"])
+def test_group_streaming_never_sends_thinking_or_preview_draft(chat_type):
+    class _DraftBot:
+        def __init__(self):
+            self.drafts = []
+
+        async def send_message_draft(self, **kwargs):
+            self.drafts.append(kwargs)
+
+    bot = _DraftBot()
+    expected = _JsonResponse({"choices": []})
+
+    async def fake_stream(client, url, *, payload, headers, on_content):
+        await on_content("**Групповой ответ**")
+        return expected
+
+    result = asyncio.run(request_completion(
+        _Client(object()),
+        {"model": "test"},
+        {},
+        SimpleNamespace(status_message=None),
+        _chat_runtime(chat_type, bot, fake_stream),
+    ))
+
+    assert result is expected
+    assert bot.drafts == []
+
+
+def test_private_streaming_with_existing_status_message_skips_thinking_draft():
+    class _DraftBot:
+        def __init__(self):
+            self.drafts = []
+
+        async def send_message_draft(self, **kwargs):
+            self.drafts.append(kwargs)
+
+    class _StatusMessage:
+        def __init__(self):
+            self.edits = []
+
+        async def edit_text(self, text, **kwargs):
+            self.edits.append((text, kwargs))
+
+    bot = _DraftBot()
+    status = _StatusMessage()
+    turn = SimpleNamespace(status_message=status, status_text="🔍 Секунду...")
+    expected = _JsonResponse({"choices": []})
+
+    async def fake_stream(client, url, *, payload, headers, on_content):
+        await on_content("Нашёл **ответ**")
+        return expected
+
+    result = asyncio.run(request_completion(
+        _Client(object()),
+        {"model": "test"},
+        {},
+        turn,
+        _chat_runtime("private", bot, fake_stream),
+    ))
+
+    assert result is expected
+    assert bot.drafts == []
+    assert status.edits == [("Нашёл <b>ответ</b>", {"parse_mode": ParseMode.HTML})]
+    assert turn.status_text == "Нашёл <b>ответ</b>"
+
+
+def test_thinking_draft_empty_rejection_still_allows_streamed_html_drafts():
+    class _StrictDraftBot:
+        def __init__(self):
+            self.drafts = []
+
+        async def send_message_draft(self, **kwargs):
+            if kwargs["text"] == "":
+                raise BadRequest("Bad Request: message text is empty")
+            self.drafts.append(kwargs)
+
+    bot = _StrictDraftBot()
+    expected = _JsonResponse({"choices": []})
+
+    async def fake_stream(client, url, *, payload, headers, on_content):
+        await on_content("**Текст**")
+        return expected
+
+    result = asyncio.run(request_completion(
+        _Client(object()),
+        {"model": "test"},
+        {},
+        SimpleNamespace(status_message=None),
+        _chat_runtime("private", bot, fake_stream),
+    ))
+
+    assert result is expected
+    assert bot.drafts == [{
+        "chat_id": 555,
+        "draft_id": 17,
+        "text": "<b>Текст</b>",
+        "parse_mode": ParseMode.HTML,
+    }]

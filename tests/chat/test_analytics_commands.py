@@ -1,7 +1,32 @@
 import asyncio
+from html.parser import HTMLParser
 from types import SimpleNamespace
 
-from berangaria.chat import handlers
+from telegram.constants import KeyboardButtonStyle
+
+from berangaria.chat import handlers, ui_kit
+
+_TELEGRAM_ALLOWED_TAGS = {"b", "i", "code", "pre", "blockquote", "a"}
+
+
+class _HTMLTagChecker(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        assert tag in _TELEGRAM_ALLOWED_TAGS, f"Unexpected HTML tag: <{tag}>"
+        self.stack.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        assert self.stack and self.stack.pop() == tag
+
+
+def _assert_valid_html(text: str) -> None:
+    checker = _HTMLTagChecker()
+    checker.feed(text)
+    checker.close()
+    assert checker.stack == []
 
 
 class _Message:
@@ -23,11 +48,20 @@ def _message_update(*, user_id: int, chat_id: int, chat_type: str):
 def test_top_uses_same_group_allowlist_as_stats(monkeypatch):
     update = _message_update(user_id=999, chat_id=-100, chat_type="supergroup")
     monkeypatch.setattr(handlers, "ALLOWED_GROUPS", [-100])
-    monkeypatch.setattr(handlers.analytics_ui, "render_top", lambda chat_id: f"top:{chat_id}")
+    monkeypatch.setattr(
+        handlers.analytics_ui,
+        "render_top",
+        lambda chat_id, period="all", tab="messages": f"top:{chat_id}:{period}:{tab}",
+    )
 
     asyncio.run(handlers.top(update, SimpleNamespace()))
 
-    assert update.message.replies == [("top:-100", {})]
+    assert len(update.message.replies) == 1
+    text, kwargs = update.message.replies[0]
+    assert text == "top:-100:all:messages"
+    assert kwargs["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert kwargs["link_preview_options"] == ui_kit.HTML_SEND_KWARGS["link_preview_options"]
+    assert kwargs["reply_markup"].inline_keyboard[0][3].callback_data == "top:all:messages"
 
 
 def test_dashboard_is_owner_only_and_private(monkeypatch):
@@ -44,16 +78,21 @@ def test_dashboard_is_owner_only_and_private(monkeypatch):
 
     group_owner = _message_update(user_id=42, chat_id=-100, chat_type="supergroup")
     asyncio.run(handlers.dashboard(group_owner, SimpleNamespace()))
-    assert "только в личном чате" in group_owner.message.replies[0][0]
+    assert (
+        group_owner.message.replies[0][0]
+        == "Эта команда доступна только владельцу в личном чате."
+    )
 
     owner = _message_update(user_id=42, chat_id=42, chat_type="private")
     asyncio.run(handlers.dashboard(owner, SimpleNamespace()))
-    assert owner.message.replies == [("dashboard", {"reply_markup": "keyboard"})]
+    assert owner.message.replies == [
+        ("dashboard", {"reply_markup": "keyboard", **ui_kit.HTML_SEND_KWARGS})
+    ]
 
 
 class _Callback:
     def __init__(self, user_id: int):
-        self.from_user = SimpleNamespace(id=user_id)
+        self.from_user = SimpleNamespace(id=user_id, is_bot=False)
         self.message = SimpleNamespace(chat=SimpleNamespace(type="private"))
         self.data = "dashboard:leaders:30d"
         self.answers = []
@@ -90,9 +129,13 @@ def test_dashboard_callback_rechecks_owner(monkeypatch):
         )
     )
     assert owner_query.edits == [
-        {"text": "leaders:30d", "reply_markup": "keyboard"}
+        {
+            "text": "leaders:30d",
+            "reply_markup": "keyboard",
+            **ui_kit.HTML_SEND_KWARGS,
+        }
     ]
-
+    assert owner_query.answers == [("Обновлено", {})]
 
 
 def test_ping_replies_with_pong_and_update_facts(monkeypatch):
@@ -143,24 +186,25 @@ def test_format_ping_reply_handles_never_updated(monkeypatch):
         ),
     )
     text = handlers._format_ping_reply()
-    assert text == "pong\nuptime=n/a since_update=never updates=0 pid=1"
+    _assert_valid_html(text)
+    assert text == "pong\n<code>uptime=n/a since_update=never updates=0 pid=1</code>"
 
 
-def test_dashboard_errors_keeps_up_to_120_chars_and_normalizes_whitespace(monkeypatch):
+def test_dashboard_errors_escapes_html_uses_expandable_blockquote_and_240_char_cap(monkeypatch):
     from berangaria.chat import analytics_ui
 
     long_cause = (
         "chat=-1001234567890:   Upstream timeout\n"
         "while connecting to <api> & retry exhausted after 5 attempts"
     )
-    over_limit = "prefix " + ("x" * 150)
+    over_limit = "prefix " + ("x" * 260)
     monkeypatch.setattr(
         analytics_ui.analytics_store,
         "get_recent_alerts",
         lambda period, limit=8: [
             {
                 "occurred_at": 1_800_000_000.0,
-                "category": "LLM",
+                "category": "LLM <v4>",
                 "message": long_cause,
                 "count": 2,
             },
@@ -180,18 +224,14 @@ def test_dashboard_errors_keeps_up_to_120_chars_and_normalizes_whitespace(monkey
     )
 
     text, _ = analytics_ui.render_dashboard("errors", "7d")
+    _assert_valid_html(text)
 
-    expected_normalized = (
-        "chat=-1001234567890: Upstream timeout "
-        "while connecting to <api> & retry exhausted after 5 attempts"
-    )
-    assert len(expected_normalized) > 40
-    assert f"  {expected_normalized}" in text
-    assert "&lt;" not in text
-    assert "&amp;" not in text
-    assert f"  {over_limit[:120]}\n" in text
-    assert "x" * 121 not in text
-    assert "  (без описания)" in text
+    assert "<blockquote expandable>" in text
+    assert "<b>[LLM &lt;v4&gt;]</b> ×2" in text
+    assert "while connecting to &lt;api&gt; &amp; retry exhausted after 5 attempts" in text
+    assert over_limit[:240] in text
+    assert "x" * 241 not in text
+    assert "(без описания)" in text
     assert "Без имени" not in text
 
 
@@ -248,12 +288,21 @@ def test_render_dashboard_queries_tracking_started_only_for_overview(monkeypatch
 
     for page in ("chats", "leaders", "activity", "errors", "system"):
         text, _ = analytics_ui.render_dashboard(page, "7d")
+        _assert_valid_html(text)
         assert "Собирается с " not in text
     assert tracking_calls == []
 
-    overview_text, _ = analytics_ui.render_dashboard("overview", "7d")
+    overview_text, overview_kb = analytics_ui.render_dashboard("overview", "7d")
+    _assert_valid_html(overview_text)
     assert "Собирается с " in overview_text
     assert tracking_calls == [1]
+    # Overview keyboard has periods + 2×3 tabs + utility row [Обновить, Доступ].
+    assert [len(row) for row in overview_kb.inline_keyboard] == [4, 3, 3, 2]
+    assert overview_kb.inline_keyboard[0][1].style == KeyboardButtonStyle.PRIMARY
+    assert "• " not in overview_kb.inline_keyboard[0][1].text
+    assert overview_kb.inline_keyboard[1][0].style == KeyboardButtonStyle.PRIMARY
+    assert overview_kb.inline_keyboard[3][0].callback_data == "dashboard:overview:7d"
+    assert overview_kb.inline_keyboard[3][1].callback_data == "access:view:users:0"
 
 
 def test_overview_surfaces_summary_cost_only_when_nonzero(monkeypatch):
@@ -286,7 +335,10 @@ def test_overview_surfaces_summary_cost_only_when_nonzero(monkeypatch):
     )
 
     without_summary, _ = analytics_ui.render_dashboard("overview", "7d")
+    _assert_valid_html(without_summary)
     assert "суммаризация" not in without_summary
+    assert "▰▰▰▰▰▰▰▰▱▱" in without_summary
+    assert "<b>80%</b>" in without_summary
 
     with_summary_data = dict(
         base_overview,
@@ -301,10 +353,11 @@ def test_overview_surfaces_summary_cost_only_when_nonzero(monkeypatch):
     )
 
     with_summary, _ = analytics_ui.render_dashboard("overview", "7d")
-    assert "в т.ч. суммаризация: $0.000450 (3)" in with_summary
+    _assert_valid_html(with_summary)
+    assert "в т.ч. суммаризация: <code>$0.000450</code> (3)" in with_summary
 
 
-def test_chats_tab_renders_per_chat_breakdown_and_mobile_keyboard(monkeypatch):
+def test_chats_tab_renders_html_cards_share_bar_and_styled_keyboard(monkeypatch):
     from berangaria.chat import analytics_ui
 
     assert analytics_ui.parse_dashboard_callback("dashboard:chats:30d") == (
@@ -330,7 +383,7 @@ def test_chats_tab_renders_per_chat_breakdown_and_mobile_keyboard(monkeypatch):
             {
                 "chat_id": 42,
                 "chat_type": "private",
-                "user_name": "Аня",
+                "user_name": "Аня <VIP>",
                 "calls": 5,
                 "chat_calls": 5,
                 "summary_calls": 0,
@@ -343,14 +396,123 @@ def test_chats_tab_renders_per_chat_breakdown_and_mobile_keyboard(monkeypatch):
     )
 
     text, keyboard = analytics_ui.render_dashboard("chats", "7d")
+    _assert_valid_html(text)
 
-    assert "Расходы по чатам · 7 дней" in text
-    assert "1. Группа -100123 — $0.0412" in text
-    assert "18 вызов. (чат 15 / сумм. 3) · 142 000 ток. · кэш 78%" in text
-    assert "2. ЛС · Аня (42) — $0.001200" in text
-    assert "5 вызов. · 8 000 ток. · кэш 90%" in text
-    # 3 rows: periods (4) + 3 tabs + 3 tabs.
-    assert [len(row) for row in keyboard.inline_keyboard] == [4, 3, 3]
+    assert "<b>Расходы по чатам · 7 дней</b>" in text
+    assert "Группа <code>-100123</code> — <b>$0.0412</b>" in text
+    assert "18 вызов. (чат 15 / сумм. 3)" in text
+    assert "142 000 ток. · кэш 78%" in text
+    assert "ЛС · Аня &lt;VIP&gt; (<code>42</code>) — <b>$0.001200</b>" in text
+    assert "5 вызов." in text
+    assert "8 000 ток. · кэш 90%" in text
+    assert "▰" in text
+    # 4 rows: periods (4) + 3 tabs + 3 tabs + utility [Обновить].
+    assert [len(row) for row in keyboard.inline_keyboard] == [4, 3, 3, 1]
+    assert keyboard.inline_keyboard[0][1].style == KeyboardButtonStyle.PRIMARY
+    assert keyboard.inline_keyboard[1][1].style == KeyboardButtonStyle.PRIMARY
+    assert keyboard.inline_keyboard[3][0].callback_data == "dashboard:chats:7d"
+
+
+def test_leaders_and_activity_tabs_render_medals_and_pre_bars(monkeypatch):
+    from berangaria.chat import analytics_ui
+
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_leaderboards",
+        lambda period, limit=5: {
+            "messages": [
+                {"user_id": 1, "name": "Alice <1>", "value": 100},
+                {"user_id": 2, "name": "Bob", "value": 50},
+                {"user_id": 3, "name": "Carol", "value": 25},
+                {"user_id": 4, "name": "Dave", "value": 10},
+            ],
+            "cost": [{"user_id": 1, "name": "Alice <1>", "value": 5_000}],
+            "replies": [],
+            "bot_reactions": [],
+        },
+    )
+    leaders_text, _ = analytics_ui.render_dashboard("leaders", "30d")
+    _assert_valid_html(leaders_text)
+    assert "🥇 Alice &lt;1&gt; — <b>100</b>" in leaders_text
+    assert "🥈 Bob — <b>50</b>" in leaders_text
+    assert "🥉 Carol — <b>25</b>" in leaders_text
+    assert "<b>4.</b> Dave — <b>10</b>" in leaders_text
+    assert "<code>$0.005000</code>" in leaders_text
+
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_activity",
+        lambda period: {
+            "hours": [(21, 50), (14, 25)],
+            "weekdays": [(2, 20), (0, 40)],
+        },
+    )
+    activity_text, _ = analytics_ui.render_dashboard("activity", "7d")
+    _assert_valid_html(activity_text)
+    assert "<pre>" in activity_text
+    assert "21:00 ██████████ 50" in activity_text
+    assert "14:00 █████░░░░░ 25" in activity_text
+    assert "Пн ██████████ 40" in activity_text
+    assert "Ср █████░░░░░ 20" in activity_text
+
+
+def test_interactive_top_renderer_keyboard_and_parser(monkeypatch):
+    from berangaria.chat import analytics_ui
+
+    calls = []
+
+    def fake_leaderboards(period="7d", *, chat_id=None, limit=5):
+        calls.append((period, chat_id, limit))
+        return {
+            "messages": [{"user_id": 1, "name": "Masha <A>", "value": 42}],
+            "replies": [{"user_id": 2, "name": "Petya", "value": 19}],
+            "bot_reactions": [{"user_id": 3, "name": "Oleg", "value": 7}],
+            "cost": [],
+        }
+
+    monkeypatch.setattr(analytics_ui.analytics_store, "get_leaderboards", fake_leaderboards)
+    monkeypatch.setattr(
+        analytics_ui.analytics_store,
+        "get_tracking_started_at",
+        lambda chat_id=None: 1_800_000_000.0,
+    )
+
+    # Backward-compatible single chat_id call.
+    chat_top = analytics_ui.render_top(-100)
+    _assert_valid_html(chat_top)
+    assert calls[-1] == ("all", -100, 10)
+    assert "🥇 Masha &lt;A&gt; — <b>42</b>" in chat_top
+    assert "<blockquote>" in chat_top
+
+    # Zero-arg call works too.
+    global_top = analytics_ui.render_top()
+    _assert_valid_html(global_top)
+    assert calls[-1] == ("all", None, 10)
+
+    # Keyword period + tab="reactions" maps to store key "bot_reactions".
+    react_top = analytics_ui.render_top(-100, period="7d", tab="reactions")
+    _assert_valid_html(react_top)
+    assert calls[-1] == ("7d", -100, 10)
+    assert "🥇 Oleg — <b>7</b>" in react_top
+
+    # Positional (period, tab) without chat_id works too.
+    replies_top = analytics_ui.render_top("30d", "replies")
+    _assert_valid_html(replies_top)
+    assert calls[-1] == ("30d", None, 10)
+    assert "🥇 Petya — <b>19</b>" in replies_top
+
+    # Interactive keyboard rows & PRIMARY active styling.
+    kb = analytics_ui.top_keyboard(period="7d", tab="reactions")
+    assert [len(row) for row in kb.inline_keyboard] == [4, 3]
+    assert kb.inline_keyboard[0][1].style == KeyboardButtonStyle.PRIMARY
+    assert kb.inline_keyboard[0][1].callback_data == "top:7d:reactions"
+    assert kb.inline_keyboard[1][2].style == KeyboardButtonStyle.PRIMARY
+    assert kb.inline_keyboard[1][2].callback_data == "top:7d:reactions"
+    assert kb.inline_keyboard[1][0].style is None
+    assert kb.inline_keyboard[1][0].callback_data == "top:7d:messages"
+
+    assert analytics_ui.parse_top_callback("top:30d:replies") == ("30d", "replies")
+    assert analytics_ui.parse_top_callback("bad") == ("all", "messages")
 
 
 def test_render_health_report_healthy_and_degraded_and_empty():
@@ -377,10 +539,12 @@ def test_render_health_report_healthy_and_degraded_and_empty():
             "qdrant_status": "ok",
             "qdrant_latency_ms": 18.4,
             "sticker_count": 315,
+            "learned_stickers_count": 7,
             "sticker_applied_version": 3,
             "sticker_target_version": 3,
             "mem0_facts_count": 42,
             "sqlite_facts_count": 42,
+            "facts_drift": 0,
             "queue": {
                 "waiting": 0,
                 "pending": 1,
@@ -408,17 +572,19 @@ def test_render_health_report_healthy_and_degraded_and_empty():
         },
     }
     report = analytics_ui.render_health_report(healthy)
+    _assert_valid_html(report)
     assert "Polling: 🟢 OK" in report
     assert "аптайм: 3ч 12м · опросов: 1 140" in report
     assert "последний poll: 4с · апдейт: 2м 15с" in report
     assert "heartbeat: 1м 20с · ошибок: нет" in report
-    assert "Модель: deepseek-flash (deepseek)" in report
+    assert "Модель: <code>deepseek-flash (deepseek)</code>" in report
     assert "кэш prompt (24ч): 84%" in report
     assert "Mem0: 🟢 готов · Qdrant: 🟢 ok (18 мс)" in report
     assert "факты: Mem0 42 / SQLite 42 (совпадают)" in report
-    assert "стикеры: 315 · индекс v3/v3 (🟢)" in report
-    assert "очередь: wait 0 / pend 1 / proc 0 / dead 0 / rec 0" in report
-    assert "истории: 6 · фото: 12/500 · описания: 40/500 · буферы: 0" in report
+    assert "стикеры: 315 · индекс v3/v3 (🟢) · добавлено: 7" in report
+    assert "wait 0 / pend 1 / proc 0 / dead 0 / rec 0" in report
+    assert "фото: <code>12/500</code>" in report
+    assert "описания: <code>40/500</code>" in report
     assert "БД: 4.2 МБ · лог: 1.8 МБ" in report
     assert "через 2ч 15м" in report
 
@@ -429,19 +595,25 @@ def test_render_health_report_healthy_and_degraded_and_empty():
             "polls_seen": 890,
             "seconds_since_update": None,
             "heartbeat_age_seconds": 750.0,
-            "last_error_type": "TimedOut",
+            "last_error_type": "TimedOut<err>",
             "last_error_age_seconds": 45.0,
         },
-        "llm": {"provider": "openrouter", "model": "deepseek-flash", "cache_hit_rate_24h": None},
+        "llm": {
+            "provider": "openrouter",
+            "model": "deepseek<flash>",
+            "cache_hit_rate_24h": None,
+        },
         "memory": {
             "mem0_initialized": False,
             "qdrant_status": "timeout",
             "qdrant_latency_ms": 3000.0,
             "sticker_count": 315,
+            "learned_stickers_count": 0,
             "sticker_applied_version": 2,
             "sticker_target_version": 3,
             "mem0_facts_count": 40,
             "sqlite_facts_count": 42,
+            "facts_drift": -2,
             "queue": {
                 "waiting": 1,
                 "pending": 4,
@@ -463,18 +635,21 @@ def test_render_health_report_healthy_and_degraded_and_empty():
         "summary": {"next_run_at": "05:00", "next_run_in_seconds": None},
     }
     degraded_report = analytics_ui.render_health_report(degraded)
+    _assert_valid_html(degraded_report)
     assert "Polling: 🟡 задержка" in degraded_report
-    assert "ошибка: TimedOut (45с)" in degraded_report
+    assert "ошибка: TimedOut&lt;err&gt; (45с)" in degraded_report
+    assert "deepseek&lt;flash&gt; (openrouter)" in degraded_report
     assert "кэш prompt (24ч): н/д" in degraded_report
     assert "Mem0: 🔴 не готов · Qdrant: 🔴 timeout (3000 мс)" in degraded_report
-    assert "⚠️ рассинхрон" in degraded_report
+    assert "⚠️ рассинхрон -2" in degraded_report
     assert "v2/v3 (⚠️ устарел)" in degraded_report
-    assert "wait 1 / pend 4 / proc 0 / dead 2 / rec 1 ⚠️" in degraded_report
+    assert "<code>wait 1 / pend 4 / proc 0 / dead 2 / rec 1</code> ⚠️" in degraded_report
     assert "буферы: 2 (msg 1, alb 1)" in degraded_report
     assert "БД: 512 Б · лог: н/д" in degraded_report
 
     # Empty dict and severe stall/error must render safely without raising.
     empty_report = analytics_ui.render_health_report({})
+    _assert_valid_html(empty_report)
     assert "Состояние системы" in empty_report
 
     severe_report = analytics_ui.render_health_report(
@@ -484,12 +659,22 @@ def test_render_health_report_healthy_and_degraded_and_empty():
             "memory": {"qdrant_status": "error"},
         }
     )
+    _assert_valid_html(severe_report)
     assert "Polling: 🔴 застрял" in severe_report
     assert "кэш prompt (24ч): н/д" in severe_report
     assert "Qdrant: 🔴 error" in severe_report
 
+    # health_keyboard builds PRIMARY refresh + dashboard button.
+    h_kb = analytics_ui.health_keyboard()
+    assert len(h_kb.inline_keyboard) == 1
+    assert h_kb.inline_keyboard[0][0].text == "🔄 Обновить"
+    assert h_kb.inline_keyboard[0][0].callback_data == "health:refresh"
+    assert h_kb.inline_keyboard[0][0].style == KeyboardButtonStyle.PRIMARY
+    assert h_kb.inline_keyboard[0][1].text == "📊 Панель"
+    assert h_kb.inline_keyboard[0][1].callback_data == "dashboard:overview:7d"
 
-def test_dashboard_system_tab_has_refresh_button_and_optional_health():
+
+def test_dashboard_system_tab_has_refresh_access_top_row_and_optional_health():
     from berangaria.chat import analytics_ui
 
     assert analytics_ui.parse_dashboard_callback("dashboard:system:30d") == (
@@ -498,15 +683,22 @@ def test_dashboard_system_tab_has_refresh_button_and_optional_health():
     )
 
     fallback_text, fallback_kb = analytics_ui.render_dashboard("system", "30d")
+    _assert_valid_html(fallback_text)
     assert "пока недоступны" in fallback_text
+    assert [len(row) for row in fallback_kb.inline_keyboard] == [2, 3, 3]
     assert fallback_kb.inline_keyboard[0][0].text == "🔄 Обновить"
     assert fallback_kb.inline_keyboard[0][0].callback_data == "dashboard:system:30d"
+    assert fallback_kb.inline_keyboard[0][0].style == KeyboardButtonStyle.PRIMARY
+    assert fallback_kb.inline_keyboard[0][1].text == "🔐 Доступ"
+    assert fallback_kb.inline_keyboard[0][1].callback_data == "access:view:users:0"
+    assert fallback_kb.inline_keyboard[2][2].style == KeyboardButtonStyle.PRIMARY
 
     live_text, live_kb = analytics_ui.render_dashboard(
         "system",
         "7d",
         health={"llm": {"provider": "deepseek", "model": "deepseek-flash"}},
     )
+    _assert_valid_html(live_text)
     assert "deepseek-flash (deepseek)" in live_text
     assert live_kb.inline_keyboard[0][0].callback_data == "dashboard:system:7d"
 
@@ -533,12 +725,19 @@ def test_health_command_is_owner_private_and_renders_snapshot(monkeypatch):
 
     group_owner = _message_update(user_id=42, chat_id=-100, chat_type="supergroup")
     asyncio.run(handlers.health_command(group_owner, SimpleNamespace()))
-    assert "только в личном чате" in group_owner.message.replies[0][0]
+    assert (
+        group_owner.message.replies[0][0]
+        == "Эта команда доступна только владельцу в личном чате."
+    )
     assert collected_args == []
 
     owner = _message_update(user_id=42, chat_id=42, chat_type="private")
     asyncio.run(handlers.health_command(owner, SimpleNamespace()))
-    assert owner.message.replies == [("health:deepseek-flash", {})]
+    assert len(owner.message.replies) == 1
+    health_text, health_kwargs = owner.message.replies[0]
+    assert health_text == "health:deepseek-flash"
+    assert health_kwargs["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert health_kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "health:refresh"
     assert collected_args == [handlers.next_summary_run]
 
 
@@ -566,7 +765,10 @@ def test_dashboard_callback_supports_chats_and_system_tabs(monkeypatch):
             SimpleNamespace(callback_query=chats_q), SimpleNamespace()
         )
     )
-    assert chats_q.edits == [{"text": "chats:30d:False", "reply_markup": "kb"}]
+    assert chats_q.edits == [
+        {"text": "chats:30d:False", "reply_markup": "kb", **ui_kit.HTML_SEND_KWARGS}
+    ]
+    assert chats_q.answers == [("Обновлено", {})]
     assert health_calls == []
 
     system_q = _Callback(42)
@@ -576,7 +778,10 @@ def test_dashboard_callback_supports_chats_and_system_tabs(monkeypatch):
             SimpleNamespace(callback_query=system_q), SimpleNamespace()
         )
     )
-    assert system_q.edits == [{"text": "system:7d:True", "reply_markup": "kb"}]
+    assert system_q.edits == [
+        {"text": "system:7d:True", "reply_markup": "kb", **ui_kit.HTML_SEND_KWARGS}
+    ]
+    assert system_q.answers == [("Обновлено", {})]
     assert health_calls == [handlers.next_summary_run]
     assert render_calls[-1][2]["health"] == {
         "llm": {"provider": "deepseek", "model": "deepseek-flash"}

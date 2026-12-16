@@ -269,7 +269,7 @@ def test_summarize_command_keeps_chat_tokens_when_summarization_fails(
 def test_clear_resets_chat_tokens_and_api_call_count(monkeypatch, isolated_db):
     from types import SimpleNamespace
 
-    from berangaria.chat import handlers
+    from berangaria.chat import handlers, ui_kit
 
     key = "private_42"
     monkeypatch.setattr(handlers, "ADMIN_MODE", False)
@@ -283,7 +283,7 @@ def test_clear_resets_chat_tokens_and_api_call_count(monkeypatch, isolated_db):
     replies = []
 
     async def reply_text(text, **kwargs):
-        replies.append(text)
+        replies.append((text, kwargs))
 
     update = SimpleNamespace(
         effective_chat=SimpleNamespace(id=42, type="private"),
@@ -291,12 +291,22 @@ def test_clear_resets_chat_tokens_and_api_call_count(monkeypatch, isolated_db):
         message=SimpleNamespace(reply_text=reply_text),
     )
 
-    asyncio.run(handlers.clear(update, SimpleNamespace()))
+    # Without args, /clear asks for inline confirmation without deleting yet.
+    asyncio.run(handlers.clear(update, SimpleNamespace(args=[])))
+    assert key in state.histories
+    assert len(replies) == 1
+    assert "Очистить историю диалога" in replies[0][0]
+    assert replies[0][1]["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert replies[0][1]["reply_markup"].inline_keyboard[0][0].callback_data == "clear:confirm:42"
+
+    # With "force", /clear deletes immediately and resets counters.
+    asyncio.run(handlers.clear(update, SimpleNamespace(args=["force"])))
 
     assert key not in state.histories
     assert key not in state.chat_tokens
     assert key not in state.api_call_count
-    assert replies == ["🧹 История очищена!"]
+    assert "История очищена" in replies[1][0]
+    assert replies[1][1]["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
 
 
 def test_clear_preserves_counters_when_db_delete_fails(monkeypatch):
@@ -324,7 +334,7 @@ def test_clear_preserves_counters_when_db_delete_fails(monkeypatch):
         message=SimpleNamespace(reply_text=reply_text),
     )
 
-    asyncio.run(handlers.clear(update, SimpleNamespace()))
+    asyncio.run(handlers.clear(update, SimpleNamespace(args=["force"])))
 
     assert key in state.histories
     assert state.chat_tokens[key] == 28_500

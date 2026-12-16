@@ -374,7 +374,8 @@ def test_streaming_preview_finishes_with_persisted_delivery(monkeypatch, tmp_pat
         _Update(), _Context(bot), key, history, "Миша", 1, True,
     ))
 
-    assert bot.drafts[0]["text"] == "потоковый ответ"
+    assert bot.drafts[0]["text"] == ""
+    assert bot.drafts[-1]["text"] == "потоковый ответ"
     assert bot.messages[0]["text"] == "потоковый ответ"
     assert history[-1]["role"] == "assistant"
     assert history[-1]["content"] == "потоковый ответ"

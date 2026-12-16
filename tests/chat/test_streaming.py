@@ -3,6 +3,8 @@ import json
 import logging
 
 import pytest
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
 
 from berangaria.chat import llm_client
 from berangaria.chat.streaming import (
@@ -351,9 +353,11 @@ class _StatusMessage:
     def __init__(self, message_id=500):
         self.message_id = message_id
         self.edits = []
+        self.edit_kwargs = []
 
     async def edit_text(self, text, **kwargs):
         self.edits.append(text)
+        self.edit_kwargs.append(kwargs)
 
 
 class _Message:
@@ -409,6 +413,7 @@ def test_private_preview_uses_native_draft_and_minimum_length():
         "chat_id": 42,
         "draft_id": 77,
         "text": "Привет",
+        "parse_mode": ParseMode.HTML,
     }]
 
 
@@ -537,7 +542,8 @@ def test_preview_suppresses_partial_opening_reasoning_tag_at_tail():
     assert context.bot.drafts[-1]["text"] == "Привет мир"
 
     asyncio.run(preview.publish("2 < 3 и всё ок"))
-    assert context.bot.drafts[-1]["text"] == "2 < 3 и всё ок"
+    assert context.bot.drafts[-1]["text"] == "2 &lt; 3 и всё ок"
+    assert context.bot.drafts[-1]["parse_mode"] == ParseMode.HTML
 
 
 def test_private_status_message_does_not_leak_unclosed_reasoning():
@@ -696,3 +702,353 @@ def test_private_status_preview_updates_turn_status_text_for_later_banner_restor
     asyncio.run(_show_status(turn, update, "🔍 Секунду..."))
     assert turn.status_text == "🔍 Секунду..."
     assert status.edits == ["Промежуточный текст", "🔍 Секунду..."]
+
+
+def test_private_draft_formats_markdown_as_html():
+    update, context = _Update("private"), _Context()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Смотри: **жирный** и `code` и _курсив_"))
+
+    assert context.bot.drafts == [{
+        "chat_id": 42,
+        "draft_id": 77,
+        "text": "Смотри: <b>жирный</b> и <code>code</code> и <i>курсив</i>",
+        "parse_mode": ParseMode.HTML,
+    }]
+
+
+def test_private_status_message_formats_html_and_tracks_turn_status_text():
+    from berangaria.tools.dispatch import ToolTurn
+
+    update, context = _Update("private"), _Context()
+    status = _StatusMessage()
+    turn = ToolTurn()
+    turn.status_message = status
+    preview = TelegramStreamPreview(
+        update,
+        context,
+        status_message=status,
+        turn=turn,
+        interval_seconds=0,
+        min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Смотри **важно** и `cmd`"))
+
+    assert status.edits == ["Смотри <b>важно</b> и <code>cmd</code>"]
+    assert status.edit_kwargs == [{"parse_mode": ParseMode.HTML}]
+    assert turn.status_text == "Смотри <b>важно</b> и <code>cmd</code>"
+
+
+def test_private_draft_bad_request_parse_error_falls_back_to_plain_without_disabling():
+    class _ParseErrorOnceBot(_Bot):
+        def __init__(self):
+            super().__init__()
+            self.attempts = []
+
+        async def send_message_draft(self, **kwargs):
+            self.attempts.append(kwargs)
+            if kwargs.get("parse_mode") == ParseMode.HTML and "сломан" in kwargs["text"]:
+                raise BadRequest("Can't parse entities: unexpected end tag")
+            self.drafts.append(kwargs)
+
+    update, context = _Update("private"), _Context()
+    context.bot = _ParseErrorOnceBot()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("**сломан** `код`"))
+    assert preview.disabled is False
+    assert context.bot.drafts == [{
+        "chat_id": 42,
+        "draft_id": 77,
+        "text": "сломан код",
+    }]
+
+    asyncio.run(preview.publish("Теперь **починен** `код`"))
+    assert preview.disabled is False
+    assert context.bot.drafts[-1] == {
+        "chat_id": 42,
+        "draft_id": 77,
+        "text": "Теперь <b>починен</b> <code>код</code>",
+        "parse_mode": ParseMode.HTML,
+    }
+
+
+def test_private_draft_typeerror_on_parse_mode_falls_back_to_plain_without_disabling():
+    class _NoParseModeBot:
+        def __init__(self):
+            self.drafts = []
+
+        async def send_message_draft(self, *, chat_id, draft_id, text):
+            self.drafts.append({
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "text": text,
+            })
+
+    update, context = _Update("private"), _Context()
+    context.bot = _NoParseModeBot()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Привет **мир**"))
+    asyncio.run(preview.publish("Привет **мир** и `код`"))
+
+    assert preview.disabled is False
+    assert context.bot.drafts == [
+        {"chat_id": 42, "draft_id": 77, "text": "Привет мир"},
+        {"chat_id": 42, "draft_id": 77, "text": "Привет мир и код"},
+    ]
+
+
+def test_private_status_message_bad_request_falls_back_to_plain_and_updates_turn():
+    from berangaria.tools.dispatch import ToolTurn
+
+    class _FallbackStatus(_StatusMessage):
+        async def edit_text(self, text, **kwargs):
+            if kwargs.get("parse_mode") == ParseMode.HTML:
+                raise BadRequest("Can't parse entities: unclosed tag")
+            await super().edit_text(text, **kwargs)
+
+    update, context = _Update("private"), _Context()
+    status = _FallbackStatus()
+    turn = ToolTurn()
+    turn.status_message = status
+    preview = TelegramStreamPreview(
+        update,
+        context,
+        status_message=status,
+        turn=turn,
+        interval_seconds=0,
+        min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Привет **мир** и `код`"))
+
+    assert preview.disabled is False
+    assert status.edits == ["Привет мир и код"]
+    assert status.edit_kwargs == [{}]
+    assert turn.status_text == "Привет мир и код"
+
+
+def test_private_status_message_not_modified_keeps_html_without_plain_fallback():
+    from berangaria.tools.dispatch import ToolTurn
+
+    class _NotModifiedStatus(_StatusMessage):
+        async def edit_text(self, text, **kwargs):
+            self.edits.append(text)
+            self.edit_kwargs.append(kwargs)
+            raise BadRequest("Message is not modified")
+
+    update, context = _Update("private"), _Context()
+    status = _NotModifiedStatus()
+    turn = ToolTurn()
+    turn.status_message = status
+    preview = TelegramStreamPreview(
+        update,
+        context,
+        status_message=status,
+        turn=turn,
+        interval_seconds=0,
+        min_chars=1,
+    )
+
+    asyncio.run(preview.publish("**Одинаково**"))
+
+    assert preview.disabled is False
+    assert status.edits == ["<b>Одинаково</b>"]
+    assert status.edit_kwargs == [{"parse_mode": ParseMode.HTML}]
+    assert turn.status_text == "<b>Одинаково</b>"
+
+
+def test_permanent_unsupported_draft_error_disables_future_previews():
+    class _UnsupportedBot(_Bot):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def send_message_draft(self, **kwargs):
+            self.calls += 1
+            raise BadRequest("Method sendMessageDraft not found")
+
+    update, context = _Update("private"), _Context()
+    context.bot = _UnsupportedBot()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.publish("Привет мир"))
+    asyncio.run(preview.publish("Привет мир ещё"))
+
+    assert preview.disabled is True
+    assert context.bot.calls == 1
+
+
+def test_html_and_plain_fallback_never_leak_unclosed_think_or_channel():
+    class _AlwaysParseErrorBot(_Bot):
+        async def send_message_draft(self, **kwargs):
+            if kwargs.get("parse_mode") == ParseMode.HTML:
+                raise BadRequest("Can't parse entities: bad tag")
+            self.drafts.append(kwargs)
+
+    # HTML path
+    update_html, context_html = _Update("private"), _Context()
+    preview_html = TelegramStreamPreview(
+        update_html, context_html, interval_seconds=0, min_chars=1,
+    )
+    asyncio.run(preview_html.publish("<think>**скрыто**"))
+    asyncio.run(preview_html.publish("<|channel>thought\n`скрыто`"))
+    assert context_html.bot.drafts == []
+
+    asyncio.run(preview_html.publish("**Видно** <think>секрет **тайный**"))
+    asyncio.run(preview_html.publish("`Код` <|channel>thought\nтайна"))
+    assert [d["text"] for d in context_html.bot.drafts] == [
+        "<b>Видно</b>",
+        "<code>Код</code>",
+    ]
+    assert all(
+        "секрет" not in d["text"] and "тайна" not in d["text"] and "<think" not in d["text"]
+        for d in context_html.bot.drafts
+    )
+
+    # Plain fallback path (on BadRequest)
+    update_plain, context_plain = _Update("private"), _Context()
+    context_plain.bot = _AlwaysParseErrorBot()
+    preview_plain = TelegramStreamPreview(
+        update_plain, context_plain, interval_seconds=0, min_chars=1,
+    )
+    asyncio.run(preview_plain.publish("<think>**скрыто**"))
+    assert context_plain.bot.drafts == []
+
+    asyncio.run(preview_plain.publish("**Видно** <think>секрет **тайный**"))
+    asyncio.run(preview_plain.publish("`Код` <|channel>thought\nтайна"))
+    assert [d["text"] for d in context_plain.bot.drafts] == ["Видно", "Код"]
+    assert all("parse_mode" not in d for d in context_plain.bot.drafts)
+    assert all(
+        "секрет" not in d["text"] and "тайна" not in d["text"] and "<think" not in d["text"]
+        for d in context_plain.bot.drafts
+    )
+
+
+def test_preview_html_over_4096_falls_back_to_plain_text():
+    update, context = _Update("private"), _Context()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+    # 1000 '&' characters stay <= 4096 in plain text but expand to 5000 chars in HTML.
+    raw = "&" * 1000
+
+    asyncio.run(preview.publish(raw))
+
+    assert preview.disabled is False
+    assert len(context.bot.drafts) == 1
+    assert context.bot.drafts[0]["text"] == raw
+    assert "parse_mode" not in context.bot.drafts[0]
+
+
+def test_start_thinking_sends_empty_draft_in_private_chat_and_allows_immediate_preview():
+    update, context = _Update("private"), _Context()
+    update.message.message_thread_id = 99
+    update.message.is_topic_message = True
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=60.0, min_chars=1,
+    )
+
+    asyncio.run(preview.start_thinking())
+    asyncio.run(preview.start_thinking())  # idempotent
+    asyncio.run(preview.publish("**Готово**"))
+
+    assert context.bot.drafts == [
+        {
+            "chat_id": 42,
+            "draft_id": 77,
+            "message_thread_id": 99,
+            "text": "",
+        },
+        {
+            "chat_id": 42,
+            "draft_id": 77,
+            "message_thread_id": 99,
+            "text": "<b>Готово</b>",
+            "parse_mode": ParseMode.HTML,
+        },
+    ]
+
+
+def test_start_thinking_never_runs_in_groups_with_status_or_after_publish():
+    # Group chat
+    group_update, group_ctx = _Update("supergroup"), _Context()
+    group_preview = TelegramStreamPreview(group_update, group_ctx)
+    asyncio.run(group_preview.start_thinking())
+    assert group_ctx.bot.drafts == []
+
+    # Private chat with existing status_message
+    status_update, status_ctx = _Update("private"), _Context()
+    status_preview = TelegramStreamPreview(
+        status_update, status_ctx, status_message=_StatusMessage(),
+    )
+    asyncio.run(status_preview.start_thinking())
+    assert status_ctx.bot.drafts == []
+
+    # Private chat after content was already published
+    published_update, published_ctx = _Update("private"), _Context()
+    published_preview = TelegramStreamPreview(
+        published_update, published_ctx, interval_seconds=0, min_chars=1,
+    )
+    asyncio.run(published_preview.publish("Уже ответил"))
+    asyncio.run(published_preview.start_thinking())
+    assert [d["text"] for d in published_ctx.bot.drafts] == ["Уже ответил"]
+
+
+def test_start_thinking_empty_text_rejection_does_not_disable_text_drafts():
+    class _RejectEmptyDraftBot(_Bot):
+        async def send_message_draft(self, **kwargs):
+            if kwargs["text"] == "":
+                raise BadRequest("Bad Request: message text is empty")
+            self.drafts.append(kwargs)
+
+    update, context = _Update("private"), _Context()
+    context.bot = _RejectEmptyDraftBot()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.start_thinking())
+    assert preview.disabled is False
+
+    asyncio.run(preview.publish("**Ответ**"))
+    assert context.bot.drafts == [{
+        "chat_id": 42,
+        "draft_id": 77,
+        "text": "<b>Ответ</b>",
+        "parse_mode": ParseMode.HTML,
+    }]
+
+
+def test_start_thinking_permanent_unsupported_error_disables_drafts():
+    class _UnsupportedBot(_Bot):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def send_message_draft(self, **kwargs):
+            self.calls += 1
+            raise BadRequest("Method sendMessageDraft is not supported")
+
+    update, context = _Update("private"), _Context()
+    context.bot = _UnsupportedBot()
+    preview = TelegramStreamPreview(
+        update, context, interval_seconds=0, min_chars=1,
+    )
+
+    asyncio.run(preview.start_thinking())
+    assert preview.disabled is True
+
+    asyncio.run(preview.publish("Не должно отправиться"))
+    assert context.bot.calls == 1

@@ -66,10 +66,13 @@ async def request_completion(
         runtime.update,
         runtime.context,
         status_message=turn.status_message,
+        turn=turn,
         interval_seconds=runtime.update_interval_seconds,
         min_chars=runtime.preview_min_chars,
     )
     try:
+        if preview.status_message is None:
+            await preview.start_thinking()
         try:
             return await runtime.stream_chat_completion(
                 client,

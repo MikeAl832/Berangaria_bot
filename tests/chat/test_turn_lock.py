@@ -150,7 +150,7 @@ def test_clear_command_holds_the_turn_lock(monkeypatch):
 
         async def clear_call():
             await entered.wait()
-            await handlers.clear(update, SimpleNamespace())
+            await handlers.clear(update, SimpleNamespace(args=["force"]))
 
         holder_task = asyncio.create_task(holder())
         clear_task = asyncio.create_task(clear_call())
@@ -167,3 +167,57 @@ def test_clear_command_holds_the_turn_lock(monkeypatch):
 
     assert finished_early is False, "/clear не дождался turn-lock"
     assert replies, "/clear должен подтвердить очистку после получения лока"
+
+
+def test_clear_callback_confirm_holds_the_turn_lock(monkeypatch):
+    """Inline `clear:confirm:<uid>` callback must serialize with turn-lock too."""
+    from types import SimpleNamespace
+
+    edits = []
+    answers = []
+    entered = asyncio.Event()
+
+    monkeypatch.setattr(handlers, "ADMIN_MODE", False)
+    monkeypatch.setattr(handlers, "_check_access_permissions", lambda *args: True)
+    monkeypatch.setattr(state, "delete_history", lambda key: True)
+
+    async def answer(text=None, **kwargs):
+        answers.append((text, kwargs))
+
+    async def edit_message_text(**kwargs):
+        edits.append(kwargs)
+
+    query = SimpleNamespace(
+        from_user=SimpleNamespace(id=42, first_name="Миша", is_bot=False),
+        message=SimpleNamespace(chat=SimpleNamespace(id=1, type="private")),
+        data="clear:confirm:42",
+        answer=answer,
+        edit_message_text=edit_message_text,
+    )
+    update = SimpleNamespace(callback_query=query)
+
+    async def run():
+        key = state.get_history_key(1, True, 42)
+        handlers.histories[key] = [{"role": "user", "content": "привет"}]
+
+        async def holder():
+            async with state.get_turn_lock(key):
+                entered.set()
+                await asyncio.sleep(0.05)
+
+        async def clear_cb():
+            await entered.wait()
+            await handlers.clear_callback(update, SimpleNamespace())
+
+        holder_task = asyncio.create_task(holder())
+        clear_task = asyncio.create_task(clear_cb())
+        await asyncio.sleep(0.01)
+        finished_early = clear_task.done()
+        await asyncio.gather(holder_task, clear_task)
+        return finished_early
+
+    finished_early = asyncio.run(asyncio.wait_for(run(), timeout=2.0))
+
+    assert finished_early is False, "clear_callback не дождался turn-lock"
+    assert edits and "История очищена" in edits[0]["text"]
+    assert answers == [("Очищено", {})]

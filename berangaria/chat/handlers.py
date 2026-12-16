@@ -1,21 +1,25 @@
 import asyncio
 import logging
 import os
+import re
 import time
+from collections import OrderedDict
 from functools import wraps
 
 import httpx
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    ReactionTypeEmoji,
-    Update,
-)
+from telegram import ReactionTypeEmoji, Update
 from telegram.error import BadRequest, Conflict, NetworkError, TimedOut
 from telegram.ext import ContextTypes
 
 from berangaria.analytics import store as analytics_store
-from berangaria.chat import analytics_ui, health, media_handlers, message_queue
+from berangaria.chat import (
+    analytics_ui,
+    health,
+    media_handlers,
+    message_queue,
+    ui_kit,
+    ui_panels,
+)
 from berangaria.chat.ambient_decision import decide_ambient_reply
 from berangaria.chat.llm_client import send_llm_request, summarize_history
 from berangaria.config import (
@@ -90,14 +94,26 @@ _album_lock = media_handlers.album_lock
 KNOCK_PER_TARGET_COOLDOWN_SECONDS = 24 * 3600.0
 KNOCK_GLOBAL_WINDOW_SECONDS = 3600.0
 KNOCK_GLOBAL_MAX_PER_WINDOW = 10
+_KNOCK_CONTEXT_MAX = 200
 _knock_target_last_sent: dict[tuple[str, int], float] = {}
 _knock_global_timestamps: list[float] = []
+_KNOCK_CONTEXT: OrderedDict[tuple[str, int], dict] = OrderedDict()
+_ACCESS_PAGE_RE = re.compile(r"стр\.\s*(\d+)/\d+")
 
 
 def reset_knock_throttle() -> None:
-    """Clear in-memory unauthorized-human knock rate-limit state (for tests)."""
+    """Clear in-memory unauthorized-human knock rate-limit and card context state."""
     _knock_target_last_sent.clear()
     _knock_global_timestamps.clear()
+    _KNOCK_CONTEXT.clear()
+
+
+def _remember_knock_context(target_key: tuple[str, int], payload: dict) -> None:
+    """Store bounded knock metadata (LRU) so callbacks preserve original knock details."""
+    _KNOCK_CONTEXT[target_key] = dict(payload)
+    _KNOCK_CONTEXT.move_to_end(target_key)
+    while len(_KNOCK_CONTEXT) > _KNOCK_CONTEXT_MAX:
+        _KNOCK_CONTEXT.popitem(last=False)
 
 
 def _queue_runtime() -> message_queue.QueueRuntime:
@@ -223,10 +239,95 @@ def access_required(func):
     return wrapper
 
 
+async def _is_chat_admin(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user_id: int,
+    is_group: bool,
+) -> bool:
+    """Return True if ``user_id`` has admin rights for this chat (owner always allowed)."""
+    if not is_group:
+        return True
+    if not ADMIN_MODE:
+        return True
+    if OWNER_USER_ID is not None and user_id == OWNER_USER_ID:
+        return True
+    bot = getattr(context, "bot", None)
+    get_chat_member = getattr(bot, "get_chat_member", None) if bot is not None else None
+    if get_chat_member is None:
+        return False
+    try:
+        chat_member = await get_chat_member(chat_id, user_id)
+        return getattr(chat_member, "status", None) in ("administrator", "creator")
+    except Exception:
+        return False
+
+
+async def _answer_callback(
+    query,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Answer a Telegram callback query with a short toast or modal alert."""
+    kwargs = {"show_alert": True} if show_alert else {}
+    try:
+        if text is None:
+            await query.answer(**kwargs)
+        else:
+            await query.answer(text, **kwargs)
+    except Exception as exc:
+        logger.debug("Не удалось ответить на callback_query: %s", exc)
+
+
+async def _edit_callback_html(
+    query,
+    text: str,
+    *,
+    reply_markup=None,
+    toast: str = "Обновлено",
+) -> bool:
+    """Edit callback message as Telegram HTML and toast the user.
+
+    Ignores ``BadRequest("Message is not modified")`` and toasts ``"Без изменений"``.
+    """
+    try:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=reply_markup,
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            await _answer_callback(query, "Без изменений")
+            return False
+        await _answer_callback(
+            query,
+            "Не удалось обновить сообщение",
+            show_alert=True,
+        )
+        raise
+    await _answer_callback(query, toast)
+    return True
+
+
+async def _safe_edit_callback_html_only(query, text: str, *, reply_markup=None) -> None:
+    """Edit callback message as Telegram HTML when ``query.answer`` was already sent."""
+    try:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=reply_markup,
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 def admin_required(func):
     """
     Декоратор для команд, требующих прав администратора в группах.
-    В личных чатах пропускает всех. В группах проверяет ADMIN_MODE.
+    В личных чатах пропускает всех. В группах проверяет ADMIN_MODE (владелец всегда разрешён).
     """
     @wraps(func)
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -237,24 +338,15 @@ def admin_required(func):
         user_id = update.effective_user.id
         is_group = update.effective_chat.type in ['group', 'supergroup']
 
-        # В личных чатах разрешаем всем
-        if not is_group:
-            return await func(update, context)
+        if not await _is_chat_admin(context, chat_id, user_id, is_group):
+            await update.message.reply_text(
+                "❌ Только администраторы могут использовать эту команду!",
+                **ui_kit.HTML_SEND_KWARGS,
+            )
+            return
 
-        # В группах проверяем ADMIN_MODE
-        if ADMIN_MODE:
-            try:
-                chat_member = await context.bot.get_chat_member(chat_id, user_id)
-                is_admin = chat_member.status in ['administrator', 'creator']
-            except Exception:
-                is_admin = False
-            
-            if not is_admin:
-                await update.message.reply_text("❌ Только администраторы могут использовать эту команду!")
-                return
-        
         return await func(update, context)
-    
+
     return wrapper
 
 
@@ -270,52 +362,44 @@ def owner_private_required(func):
             logger.info("🚫 [dim]Owner-команда отклонена (user=%s)[/]", user_id)
             return
         if not is_private:
-            await update.message.reply_text("Панель владельца доступна только в личном чате со мной.")
+            await update.message.reply_text(
+                "Эта команда доступна только владельцу в личном чате.",
+                **ui_kit.HTML_SEND_KWARGS,
+            )
             return
         return await func(update, context)
 
     return wrapper
+
 
 @access_required
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
 
-    user_name = update.effective_user.first_name
-    is_group = update.effective_chat.type in ['group', 'supergroup']
+    is_group = update.effective_chat.type in ["group", "supergroup"]
+    is_owner_private = (
+        not is_group
+        and OWNER_USER_ID is not None
+        and update.effective_user.id == OWNER_USER_ID
+    )
+    bot = getattr(context, "bot", None)
+    bot_name = getattr(bot, "first_name", None) or "Бер"
+    text = ui_panels.render_start_card(
+        is_group=is_group,
+        is_owner_private=is_owner_private,
+        bot_name=bot_name,
+    )
+    keyboard = ui_panels.start_keyboard(
+        is_group=is_group,
+        is_owner_private=is_owner_private,
+    )
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
+    )
 
-    if is_group:
-        await update.message.reply_text(
-            f"👋 Привет, {user_name}!\n\n"
-            f"📌 Как ко мне обращаться:\n"
-            f"• Ответить на моё сообщение (reply)\n"
-            f"• Написать @{context.bot.username}\n"
-            f"• Назвать меня {context.bot.first_name}\n\n"
-            f"🎲 Базовый шанс случайного ответа: {state.random_reply_chance}%\n"
-            f"Команды:\n"
-            f"/clear — очистить историю\n"
-            f"/stats — статистика\n"
-            f"/ping — проверка живости\n"
-            f"/top — лидерборд чата\n"
-            f"/summarize — сжатие истории\n"
-            f"/random X — изменить шанс случайных ответов"
-        )
-    else:
-        owner_command = (
-            "\n/dashboard — панель владельца"
-            if update.effective_user.id == OWNER_USER_ID
-            else ""
-        )
-        await update.message.reply_text(
-            f"👋 Привет, {user_name}!\n\n"
-            f"Команды:\n"
-            f"/clear — очистить историю\n"
-            f"/stats — статистика\n"
-            f"/ping — проверка живости\n"
-            f"/top — лидерборд чата\n"
-            f"/summarize — сжатие истории"
-            f"{owner_command}"
-        )
 
 @access_required
 @admin_required
@@ -323,29 +407,108 @@ async def random_chance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
 
-    is_group = update.effective_chat.type in ['group', 'supergroup']
+    is_group = update.effective_chat.type in ["group", "supergroup"]
     if not is_group:
-        await update.message.reply_text("Эта команда работает только в группах!")
+        await update.message.reply_text(
+            "Эта команда работает только в группах!",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
 
-    if not context.args:
+    args = getattr(context, "args", None) or []
+    if not args:
+        current = state.random_reply_chance
         await update.message.reply_text(
-            f"Текущий базовый шанс: {state.random_reply_chance}%\n"
-            "Фактический шанс зависит от активности чата. Используйте: /random 0-100"
+            ui_panels.render_random_card(current),
+            reply_markup=ui_panels.random_keyboard(current),
+            **ui_kit.HTML_SEND_KWARGS,
         )
         return
 
     try:
-        new_chance = int(context.args[0])
-        if not 0 <= new_chance <= 100:
-            await update.message.reply_text("Шанс должен быть от 0 до 100!")
-            return
-
-        saved_chance = state.set_random_reply_chance(new_chance)
-        await update.message.reply_text(f"✅ Базовый шанс изменён на {saved_chance}%")
-
+        new_chance = int(args[0])
     except ValueError:
-        await update.message.reply_text("Укажите число от 0 до 100")
+        await update.message.reply_text(
+            "Укажите число от 0 до 100.",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+        return
+
+    if not 0 <= new_chance <= 100:
+        await update.message.reply_text(
+            "Шанс должен быть от 0 до 100!",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+        return
+
+    saved_chance = state.set_random_reply_chance(new_chance)
+    await update.message.reply_text(
+        ui_panels.render_random_card(saved_chance),
+        reply_markup=ui_panels.random_keyboard(saved_chance),
+        **ui_kit.HTML_SEND_KWARGS,
+    )
+
+
+async def random_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle inline preset selection for ``/random`` (`random:set:<pct>`)."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = getattr(query, "message", None)
+    chat = getattr(message, "chat", None)
+    user = getattr(query, "from_user", None)
+    if chat is None or user is None or getattr(user, "is_bot", False):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    chat_id = chat.id
+    user_id = user.id
+    is_group = getattr(chat, "type", None) in ["group", "supergroup"]
+    if not is_group:
+        await _answer_callback(
+            query, "Эта настройка работает только в группах.", show_alert=True
+        )
+        return
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+    if not await _is_chat_admin(context, chat_id, user_id, is_group):
+        await _answer_callback(
+            query,
+            "Только администраторы могут менять эту настройку.",
+            show_alert=True,
+        )
+        return
+
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "random" or parts[1] != "set":
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+    try:
+        pct = int(parts[2])
+    except ValueError:
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+    if not 0 <= pct <= 100:
+        await _answer_callback(query, "Шанс должен быть от 0 до 100.", show_alert=True)
+        return
+
+    try:
+        saved_chance = state.set_random_reply_chance(pct)
+    except Exception as exc:
+        logger.exception("❌ Не удалось сохранить шанс случайного ответа: %s", exc)
+        await _answer_callback(
+            query, "Не удалось сохранить настройку", show_alert=True
+        )
+        return
+
+    await _edit_callback_html(
+        query,
+        ui_panels.render_random_card(saved_chance),
+        reply_markup=ui_panels.random_keyboard(saved_chance),
+        toast=f"Шанс: {saved_chance}%",
+    )
+
 
 async def _discard_pending_buffers(
     key: str, chat_id: int, user_id: int, is_group: bool
@@ -389,17 +552,13 @@ async def _discard_pending_buffers(
     return discarded
 
 
-@access_required
-@admin_required
-async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message is None:
-        return
+async def _execute_clear_history(
+    key: str, chat_id: int, user_id: int, is_group: bool
+) -> tuple[bool, bool]:
+    """Cancel pending buffers and durably clear history under turn -> history lock.
 
-    chat_id = update.effective_chat.id
-    user_id = update.effective_user.id
-    is_group = update.effective_chat.type in ['group', 'supergroup']
-    key = get_history_key(chat_id, not is_group, user_id)
-
+    Returns ``(deleted, existed)``.
+    """
     # Сначала гасим debounce-буфер: иначе его таймер проснётся через несколько
     # секунд, пересоздаст историю из доклирового сообщения и ответит на то, что
     # просили стереть. Делаем это ДО взятия turn-lock — вложенности
@@ -413,17 +572,136 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
             histories.pop(key, None)
             state.chat_tokens.pop(key, None)
             state.api_call_count.pop(key, None)
+    return deleted, existed
 
+
+_CLEAR_DONE_HTML = (
+    "✅ <b>История очищена</b>\n"
+    "<blockquote>Долговременная память сохранена.</blockquote>"
+)
+
+
+@access_required
+@admin_required
+async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message is None:
+        return
+
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    is_group = update.effective_chat.type in ["group", "supergroup"]
+    key = get_history_key(chat_id, not is_group, user_id)
+
+    args = getattr(context, "args", None) or []
+    immediate = bool(args and str(args[0]).strip().lower() in {"force", "now"})
+    if not immediate:
+        msg_count = len(histories.get(key, []))
+        token_count = chat_tokens.get(key, 0)
+        await update.message.reply_text(
+            ui_panels.render_clear_confirm(
+                message_count=msg_count,
+                total_tokens=token_count,
+            ),
+            reply_markup=ui_panels.clear_confirm_keyboard(user_id),
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+        return
+
+    deleted, existed = await _execute_clear_history(key, chat_id, user_id, is_group)
     if not deleted:
         await update.message.reply_text(
-            "⚠️ Не удалось очистить историю — она осталась на месте. Попробуйте позже."
+            "⚠️ <b>Не удалось очистить историю</b>\n"
+            "<blockquote>Она осталась на месте. Попробуйте позже.</blockquote>",
+            **ui_kit.HTML_SEND_KWARGS,
         )
         return
 
     if existed:
-        await update.message.reply_text("🧹 История очищена!")
+        await update.message.reply_text(
+            _CLEAR_DONE_HTML,
+            **ui_kit.HTML_SEND_KWARGS,
+        )
     else:
-        await update.message.reply_text("История и так пуста!")
+        await update.message.reply_text(
+            "ℹ️ <b>История и так пуста.</b>",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
+
+
+async def clear_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle confirmation/cancellation for ``/clear`` (`clear:<confirm|cancel>:<uid>`)."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = getattr(query, "message", None)
+    chat = getattr(message, "chat", None)
+    user = getattr(query, "from_user", None)
+    if chat is None or user is None or getattr(user, "is_bot", False):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    chat_id = chat.id
+    user_id = user.id
+    is_group = getattr(chat, "type", None) in ["group", "supergroup"]
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+    if not await _is_chat_admin(context, chat_id, user_id, is_group):
+        await _answer_callback(
+            query,
+            "Только администраторы могут очистить историю.",
+            show_alert=True,
+        )
+        return
+
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "clear" or parts[1] not in {"confirm", "cancel"}:
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+    action = parts[1]
+    try:
+        initiator_uid = int(parts[2])
+    except ValueError:
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+    if initiator_uid <= 0:
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+
+    is_owner = OWNER_USER_ID is not None and user_id == OWNER_USER_ID
+    if user_id != initiator_uid and not is_owner:
+        await _answer_callback(
+            query,
+            "Подтвердить может только инициатор команды или владелец.",
+            show_alert=True,
+        )
+        return
+
+    if action == "cancel":
+        await _edit_callback_html(
+            query,
+            "Отменено.",
+            reply_markup=None,
+            toast="Отменено",
+        )
+        return
+
+    key = get_history_key(chat_id, not is_group, user_id)
+    deleted, _existed = await _execute_clear_history(key, chat_id, user_id, is_group)
+    if not deleted:
+        await _answer_callback(
+            query,
+            "Не удалось очистить историю. Попробуйте позже.",
+            show_alert=True,
+        )
+        return
+
+    await _edit_callback_html(
+        query,
+        _CLEAR_DONE_HTML,
+        reply_markup=None,
+        toast="Очищено",
+    )
 
 
 def _format_ping_reply() -> str:
@@ -439,11 +717,11 @@ def _format_ping_reply() -> str:
         if snap.seconds_since_update is not None
         else "never"
     )
-    return (
-        "pong\n"
+    facts = (
         f"uptime={uptime} since_update={since_update} "
         f"updates={snap.updates_seen} pid={snap.pid}"
     )
+    return f"pong\n{ui_kit.code(facts)}"
 
 
 @access_required
@@ -451,7 +729,35 @@ async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Лёгкая проверка живости: доступ как у /stats, без DM владельцу."""
     if update.message is None:
         return
-    await update.message.reply_text(_format_ping_reply())
+    await update.message.reply_text(_format_ping_reply(), **ui_kit.HTML_SEND_KWARGS)
+
+
+async def _build_stats_view(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    user_id: int,
+    is_group: bool,
+):
+    key = get_history_key(chat_id, not is_group, user_id)
+    history = histories.get(key, [])
+    msg_count = len(history)
+    token_count = chat_tokens.get(key, 0)
+    summary_eligible = msg_count > SUMMARY_INTERVAL + 1
+    can_admin = await _is_chat_admin(context, chat_id, user_id, is_group)
+    text = ui_panels.render_stats_card(
+        message_count=msg_count,
+        total_tokens=token_count,
+        max_tokens=MAX_CONTEXT_TOKENS,
+        api_calls=api_call_count.get(key, 0),
+        is_group=is_group,
+        random_reply_chance=state.random_reply_chance,
+        summary_eligible=summary_eligible,
+    )
+    keyboard = ui_panels.stats_keyboard(
+        summary_eligible=summary_eligible,
+        can_admin=can_admin,
+    )
+    return text, keyboard
 
 
 @access_required
@@ -461,21 +767,102 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
-    is_group = update.effective_chat.type in ['group', 'supergroup']
-    key = get_history_key(chat_id, not is_group, user_id)
-
-    history = histories.get(key, [])
-    msg_count = len(history)
-    token_count = chat_tokens.get(key, 0)
-    chat_type = "группы" if is_group else "личного чата"
-
+    is_group = update.effective_chat.type in ["group", "supergroup"]
+    text, keyboard = await _build_stats_view(context, chat_id, user_id, is_group)
     await update.message.reply_text(
-        f"📊 Статистика {chat_type}:\n"
-        f"Сообщений в истории: {msg_count}\n"
-        f"Токенов (с учетом системного промпта): {token_count}/{MAX_CONTEXT_TOKENS}\n"
-        f"Вызовов API: {api_call_count.get(key, 0)}\n"
-        f"🎲 Базовый шанс случайного ответа: {state.random_reply_chance}%"
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
     )
+
+
+async def stats_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle inline actions on ``/stats`` (`stats:refresh|summarize|clear`)."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = getattr(query, "message", None)
+    chat = getattr(message, "chat", None)
+    user = getattr(query, "from_user", None)
+    if chat is None or user is None or getattr(user, "is_bot", False):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    chat_id = chat.id
+    user_id = user.id
+    is_group = getattr(chat, "type", None) in ["group", "supergroup"]
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    action = query.data or ""
+    if action == "stats:refresh":
+        text, keyboard = await _build_stats_view(context, chat_id, user_id, is_group)
+        await _edit_callback_html(query, text, reply_markup=keyboard, toast="Обновлено")
+        return
+
+    if action == "stats:clear":
+        if not await _is_chat_admin(context, chat_id, user_id, is_group):
+            await _answer_callback(
+                query,
+                "Только администраторы могут очистить историю.",
+                show_alert=True,
+            )
+            return
+        key = get_history_key(chat_id, not is_group, user_id)
+        text = ui_panels.render_clear_confirm(
+            message_count=len(histories.get(key, [])),
+            total_tokens=chat_tokens.get(key, 0),
+        )
+        keyboard = ui_panels.clear_confirm_keyboard(user_id)
+        await _edit_callback_html(
+            query,
+            text,
+            reply_markup=keyboard,
+            toast="Подтвердите очистку",
+        )
+        return
+
+    if action == "stats:summarize":
+        if not await _is_chat_admin(context, chat_id, user_id, is_group):
+            await _answer_callback(
+                query,
+                "Только администраторы могут сжать диалог.",
+                show_alert=True,
+            )
+            return
+        key = get_history_key(chat_id, not is_group, user_id)
+        min_for_shrink = SUMMARY_INTERVAL + 1
+        current_history = histories.get(key)
+        if not current_history or len(current_history) <= min_for_shrink:
+            await _answer_callback(
+                query,
+                f"История слишком короткая (нужно больше {min_for_shrink} сообщ.).",
+                show_alert=True,
+            )
+            return
+        await _answer_callback(query, "Сжимаю диалог...")
+        await _safe_edit_callback_html_only(
+            query,
+            "📝 <b>Создаю краткое содержание диалога...</b>",
+            reply_markup=None,
+        )
+
+        async def _edit_status(html_text: str) -> None:
+            await _safe_edit_callback_html_only(query, html_text, reply_markup=None)
+
+        async with get_turn_lock(key):
+            history = histories.get(key)
+            if not history or len(history) <= min_for_shrink:
+                await _edit_status(
+                    "📝 <b>История слишком короткая для сжатия</b>\n"
+                    f"<blockquote>Нужно больше {ui_kit.code(min_for_shrink)} сообщений.</blockquote>"
+                )
+                return
+            await _compress_and_persist_history(key, history, _edit_status)
+        return
+
+    await _answer_callback(query, "Некорректные данные", show_alert=True)
 
 
 @access_required
@@ -483,12 +870,55 @@ async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message is None:
         return
     try:
-        text = analytics_ui.render_top(update.effective_chat.id)
+        text = analytics_ui.render_top(
+            update.effective_chat.id, period="all", tab="messages"
+        )
+        keyboard = analytics_ui.top_keyboard(period="all", tab="messages")
     except Exception as exc:
         logger.exception("❌ Не удалось построить /top: %s", exc)
-        await update.message.reply_text("Статистика временно недоступна.")
+        await update.message.reply_text(
+            "Статистика временно недоступна.",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
-    await update.message.reply_text(text)
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
+    )
+
+
+async def top_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle interactive period/metric switching for ``/top`` (`top:<period>:<tab>`)."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = getattr(query, "message", None)
+    chat = getattr(message, "chat", None)
+    user = getattr(query, "from_user", None)
+    if chat is None or user is None or getattr(user, "is_bot", False):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    chat_id = chat.id
+    user_id = user.id
+    is_group = getattr(chat, "type", None) in ["group", "supergroup"]
+    if not _check_access_permissions(chat_id, user_id, is_group):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+
+    period, tab = analytics_ui.parse_top_callback(query.data or "")
+    try:
+        text = analytics_ui.render_top(chat_id, period=period, tab=tab)
+        keyboard = analytics_ui.top_keyboard(period=period, tab=tab)
+    except Exception as exc:
+        logger.exception("❌ Не удалось обновить /top: %s", exc)
+        await _answer_callback(
+            query, "Статистика временно недоступна", show_alert=True
+        )
+        return
+
+    await _edit_callback_html(query, text, reply_markup=keyboard, toast="Обновлено")
 
 
 @owner_private_required
@@ -497,9 +927,16 @@ async def dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, keyboard = analytics_ui.render_dashboard()
     except Exception as exc:
         logger.exception("❌ Не удалось построить /dashboard: %s", exc)
-        await update.message.reply_text("Панель временно недоступна.")
+        await update.message.reply_text(
+            "Панель временно недоступна.",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
-    await update.message.reply_text(text, reply_markup=keyboard)
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
+    )
 
 
 @owner_private_required
@@ -510,22 +947,73 @@ async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             next_summary_run=next_summary_run
         )
         text = analytics_ui.render_health_report(snapshot)
+        keyboard = analytics_ui.health_keyboard()
     except Exception as exc:
         logger.exception("❌ Не удалось собрать /health: %s", exc)
-        await update.message.reply_text("Диагностика временно недоступна.")
+        await update.message.reply_text(
+            "Диагностика временно недоступна.",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
-    await update.message.reply_text(text)
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
+    )
+
+
+async def health_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle owner-only refresh presses on ``/health`` (`health:refresh`)."""
+    query = update.callback_query
+    if query is None:
+        return
+    message = getattr(query, "message", None)
+    user = getattr(query, "from_user", None)
+    user_id = user.id if user is not None else None
+    chat_type = getattr(getattr(message, "chat", None), "type", None)
+    if (
+        OWNER_USER_ID is None
+        or user is None
+        or getattr(user, "is_bot", False)
+        or user_id != OWNER_USER_ID
+        or chat_type != "private"
+    ):
+        await _answer_callback(query, "Недоступно", show_alert=True)
+        return
+    if (query.data or "") != "health:refresh":
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
+        return
+    try:
+        snapshot = await health.collect_health_snapshot(
+            next_summary_run=next_summary_run
+        )
+        text = analytics_ui.render_health_report(snapshot)
+        keyboard = analytics_ui.health_keyboard()
+    except Exception as exc:
+        logger.exception("❌ Не удалось обновить /health: %s", exc)
+        await _answer_callback(
+            query, "Диагностика временно недоступна", show_alert=True
+        )
+        return
+    await _edit_callback_html(query, text, reply_markup=keyboard, toast="Обновлено")
 
 
 async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query is None:
         return
-    message = query.message
-    user_id = query.from_user.id if query.from_user is not None else None
+    message = getattr(query, "message", None)
+    user = getattr(query, "from_user", None)
+    user_id = user.id if user is not None else None
     chat_type = getattr(getattr(message, "chat", None), "type", None)
-    if OWNER_USER_ID is None or user_id != OWNER_USER_ID or chat_type != "private":
-        await query.answer("Недоступно", show_alert=True)
+    if (
+        OWNER_USER_ID is None
+        or user is None
+        or getattr(user, "is_bot", False)
+        or user_id != OWNER_USER_ID
+        or chat_type != "private"
+    ):
+        await _answer_callback(query, "Недоступно", show_alert=True)
         return
     page, period = analytics_ui.parse_dashboard_callback(query.data or "")
     try:
@@ -540,14 +1028,11 @@ async def dashboard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             text, keyboard = analytics_ui.render_dashboard(page, period)
     except Exception as exc:
         logger.exception("❌ Не удалось обновить /dashboard: %s", exc)
-        await query.answer("Статистика временно недоступна", show_alert=True)
+        await _answer_callback(
+            query, "Статистика временно недоступна", show_alert=True
+        )
         return
-    await query.answer()
-    try:
-        await query.edit_message_text(text=text, reply_markup=keyboard)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+    await _edit_callback_html(query, text, reply_markup=keyboard, toast="Обновлено")
 
 
 def _parse_access_target_args(args: list[str] | None) -> tuple[str, int] | None:
@@ -579,42 +1064,55 @@ def _parse_access_target_args(args: list[str] | None) -> tuple[str, int] | None:
     return None
 
 
+def _build_access_panel(tab: str = "users", page: int = 0):
+    norm_tab = "groups" if tab == "groups" else "users"
+    overrides = state.get_allowlist_overrides()
+    effective_users = state.get_effective_allowed_users(
+        ALLOWED_USERS, owner_id=OWNER_USER_ID
+    )
+    effective_groups = state.get_effective_allowed_groups(ALLOWED_GROUPS)
+    if norm_tab == "users":
+        return ui_panels.render_access_panel(
+            tab="users",
+            page=page,
+            base_ids=ALLOWED_USERS,
+            extra_ids=overrides["allowed_users_extra"],
+            revoked_ids=overrides["allowed_users_revoked"],
+            owner_id=OWNER_USER_ID,
+            other_count=len(effective_groups),
+        )
+    return ui_panels.render_access_panel(
+        tab="groups",
+        page=page,
+        base_ids=ALLOWED_GROUPS,
+        extra_ids=overrides["allowed_groups_extra"],
+        revoked_ids=overrides["allowed_groups_revoked"],
+        owner_id=OWNER_USER_ID,
+        other_count=len(effective_users),
+    )
+
+
+def _current_access_panel_page(message) -> int:
+    """Extract 0-based page from existing access panel header, defaulting to 0."""
+    raw_text = getattr(message, "text", None) or ""
+    match = _ACCESS_PAGE_RE.search(str(raw_text))
+    if not match:
+        return 0
+    try:
+        return max(0, int(match.group(1)) - 1)
+    except ValueError:
+        return 0
+
+
 @owner_private_required
 async def access_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Display effective user/group allowlists and dynamic SQLite overrides."""
-    effective_users = sorted(
-        state.get_effective_allowed_users(ALLOWED_USERS, owner_id=OWNER_USER_ID)
+    """Display interactive HTML user/group allowlists and dynamic SQLite overrides."""
+    text, keyboard = _build_access_panel(tab="users", page=0)
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        **ui_kit.HTML_SEND_KWARGS,
     )
-    effective_groups = sorted(state.get_effective_allowed_groups(ALLOWED_GROUPS))
-    overrides = state.get_allowlist_overrides()
-
-    def _fmt_ids(ids: list[int], *, mark_owner: bool = False) -> str:
-        if not ids:
-            return "нет"
-        parts = []
-        for item in ids:
-            if mark_owner and OWNER_USER_ID is not None and item == OWNER_USER_ID:
-                parts.append(f"{item} (owner)")
-            else:
-                parts.append(str(item))
-        return ", ".join(parts)
-
-    lines = [
-        "🔐 Списки доступа",
-        "",
-        f"Пользователи ({len(effective_users)}): {_fmt_ids(effective_users, mark_owner=True)}",
-        f"  +extra: {_fmt_ids(overrides['allowed_users_extra'])}",
-        f"  -revoked: {_fmt_ids(overrides['allowed_users_revoked'])}",
-        "",
-        f"Группы ({len(effective_groups)}): {_fmt_ids(effective_groups)}",
-        f"  +extra: {_fmt_ids(overrides['allowed_groups_extra'])}",
-        f"  -revoked: {_fmt_ids(overrides['allowed_groups_revoked'])}",
-        "",
-        "Управление:",
-        "/allow [user|group] <id> (или ответом на пересланное сообщение)",
-        "/deny [user|group] <id>",
-    ]
-    await update.message.reply_text("\n".join(lines))
 
 
 @owner_private_required
@@ -629,41 +1127,55 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sender_id = getattr(sender_user, "id", None) if sender_user is not None else None
             if isinstance(sender_id, int) and not isinstance(sender_id, bool) and sender_id > 0:
                 if not state.allow_user(sender_id):
-                    await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+                    await update.message.reply_text(
+                        "⚠️ <b>Не удалось сохранить изменения доступа.</b>",
+                        **ui_kit.HTML_SEND_KWARGS,
+                    )
                     return
                 sender_name = escape_user_text(
                     " ".join(str(getattr(sender_user, "first_name", None) or "").split())
                 )
-                suffix = f" ({sender_name})" if sender_name else ""
+                suffix = f" ({ui_kit.esc(sender_name)})" if sender_name else ""
                 await update.message.reply_text(
-                    f"✅ Доступ выдан: пользователь {sender_id}{suffix}"
+                    f"✅ <b>Доступ выдан:</b> пользователь {ui_kit.code(sender_id)}{suffix}",
+                    **ui_kit.HTML_SEND_KWARGS,
                 )
                 return
             await update.message.reply_text(
-                "❌ Не удалось извлечь ID из пересланного сообщения "
-                "(возможно, отправитель скрыл аккаунт). Укажите ID вручную: /allow <id>"
+                "❌ <b>Не удалось извлечь ID</b> из пересланного сообщения "
+                "(возможно, отправитель скрыл аккаунт). "
+                f"Укажите ID вручную: {ui_kit.code('/allow <id>')}",
+                **ui_kit.HTML_SEND_KWARGS,
             )
             return
         await update.message.reply_text(
-            "Использование: /allow [user|group] <id> или ответьте /allow "
-            "на пересланное сообщение пользователя."
+            f"Использование: {ui_kit.code('/allow [user|group] <id>')} или ответьте "
+            f"{ui_kit.code('/allow')} на пересланное сообщение пользователя.",
+            **ui_kit.HTML_SEND_KWARGS,
         )
         return
 
     parsed = _parse_access_target_args(args)
     if parsed is None:
         await update.message.reply_text(
-            "Некорректные аргументы. Использование: /allow [user|group] <id>"
+            f"Некорректные аргументы. Использование: {ui_kit.code('/allow [user|group] <id>')}",
+            **ui_kit.HTML_SEND_KWARGS,
         )
         return
 
     kind, target_id = parsed
     saved = state.allow_user(target_id) if kind == "user" else state.allow_group(target_id)
     if not saved:
-        await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+        await update.message.reply_text(
+            "⚠️ <b>Не удалось сохранить изменения доступа.</b>",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
     label = "пользователь" if kind == "user" else "группа"
-    await update.message.reply_text(f"✅ Доступ выдан: {label} {target_id}")
+    await update.message.reply_text(
+        f"✅ <b>Доступ выдан:</b> {label} {ui_kit.code(target_id)}",
+        **ui_kit.HTML_SEND_KWARGS,
+    )
 
 
 @owner_private_required
@@ -673,13 +1185,17 @@ async def deny_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     parsed = _parse_access_target_args(args)
     if parsed is None:
         await update.message.reply_text(
-            "Использование: /deny [user|group] <id>"
+            f"Использование: {ui_kit.code('/deny [user|group] <id>')}",
+            **ui_kit.HTML_SEND_KWARGS,
         )
         return
 
     kind, target_id = parsed
     if kind == "user" and OWNER_USER_ID is not None and target_id == OWNER_USER_ID:
-        await update.message.reply_text("❌ Нельзя отозвать доступ у владельца.")
+        await update.message.reply_text(
+            "❌ <b>Нельзя отозвать доступ у владельца.</b>",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
 
     saved = (
@@ -688,16 +1204,22 @@ async def deny_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else state.deny_group(target_id)
     )
     if not saved:
-        await update.message.reply_text("⚠️ Не удалось сохранить изменения доступа.")
+        await update.message.reply_text(
+            "⚠️ <b>Не удалось сохранить изменения доступа.</b>",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
         return
     label = "пользователь" if kind == "user" else "группа"
-    await update.message.reply_text(f"🚫 Доступ отозван: {label} {target_id}")
+    await update.message.reply_text(
+        f"🚫 <b>Доступ отозван:</b> {label} {ui_kit.code(target_id)}",
+        **ui_kit.HTML_SEND_KWARGS,
+    )
 
 
 async def _notify_owner_knock(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Send a rate-limited owner DM when an unauthorized human knocks."""
+    """Send a rate-limited HTML owner DM when an unauthorized human knocks."""
     chat = getattr(update, "effective_chat", None)
     user = getattr(update, "effective_user", None)
     message = getattr(update, "message", None)
@@ -748,7 +1270,7 @@ async def _notify_owner_knock(
     full_name = " ".join(part for part in (first_name, last_name) if part) or "Без имени"
     safe_user_name = escape_user_text(full_name)[:80]
     raw_username = str(getattr(user, "username", None) or "").strip().lstrip("@")
-    username_part = f" (@{escape_user_text(raw_username)[:64]})" if raw_username else ""
+    safe_username = escape_user_text(raw_username)[:64] if raw_username else None
 
     raw_preview = ""
     if message is not None:
@@ -758,42 +1280,28 @@ async def _notify_owner_knock(
     clean_preview = " ".join(str(raw_preview).split())
     if len(clean_preview) > 200:
         clean_preview = clean_preview[:197] + "..."
-    safe_preview = escape_user_text(clean_preview) if clean_preview else "(без текста)"
+    safe_preview = escape_user_text(clean_preview) if clean_preview else ""
 
+    safe_title: str | None = None
     if is_group:
         raw_title = (
             " ".join(str(getattr(chat, "title", None) or "").split()) or "Без названия"
         )
         safe_title = escape_user_text(raw_title)[:100]
-        text = (
-            "🚪 Запрос доступа (группа)\n"
-            f"Группа: {safe_title}\n"
-            f"Chat ID: {target_id}\n"
-            f"Позвал: {safe_user_name}{username_part} (ID: {user.id})\n"
-            f"Сообщение: {safe_preview}"
-        )
-    else:
-        text = (
-            "🚪 Запрос доступа (личка)\n"
-            f"Пользователь: {safe_user_name}{username_part}\n"
-            f"User ID: {target_id}\n"
-            f"Сообщение: {safe_preview}"
-        )
 
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "✅ Разрешить",
-                    callback_data=f"access:allow:{kind}:{target_id}",
-                ),
-                InlineKeyboardButton(
-                    "🚫 Игнорировать",
-                    callback_data=f"access:ignore:{kind}:{target_id}",
-                ),
-            ]
-        ]
-    )
+    knock_payload = {
+        "kind": kind,
+        "target_id": target_id,
+        "actor_id": int(user.id),
+        "actor_name": safe_user_name,
+        "username": safe_username,
+        "chat_title": safe_title,
+        "preview": safe_preview,
+    }
+    _remember_knock_context(target_key, knock_payload)
+
+    text = ui_panels.render_knock_card(**knock_payload, verdict=None)
+    keyboard = ui_panels.knock_keyboard(kind=kind, target_id=target_id, verdict=None)
 
     try:
         await asyncio.wait_for(
@@ -801,6 +1309,7 @@ async def _notify_owner_knock(
                 chat_id=destination,
                 text=text,
                 reply_markup=keyboard,
+                **ui_kit.HTML_SEND_KWARGS,
             ),
             timeout=8.0,
         )
@@ -813,12 +1322,13 @@ async def _notify_owner_knock(
 
 
 async def access_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle inline Allow/Ignore buttons on owner access knock notifications."""
+    """Handle owner-only ``/access`` panel and knock notification callbacks."""
     query = update.callback_query
     if query is None:
         return
-    message = query.message
-    user_id = query.from_user.id if query.from_user is not None else None
+    message = getattr(query, "message", None)
+    user = getattr(query, "from_user", None)
+    user_id = user.id if user is not None else None
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", None)
     chat_type = getattr(chat, "type", None)
@@ -828,50 +1338,199 @@ async def access_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if (
         OWNER_USER_ID is None
+        or user is None
+        or getattr(user, "is_bot", False)
         or user_id != OWNER_USER_ID
         or not (in_owner_dm or in_alert_chat)
     ):
-        await query.answer("Недоступно", show_alert=True)
+        await _answer_callback(query, "Недоступно", show_alert=True)
         return
 
     parts = (query.data or "").split(":")
     if len(parts) != 4 or parts[0] != "access":
-        await query.answer("Некорректные данные", show_alert=True)
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
         return
-    action, kind, raw_target_id = parts[1], parts[2], parts[3]
-    if action not in {"allow", "ignore"} or kind not in {"user", "group"}:
-        await query.answer("Некорректные данные", show_alert=True)
+    action = parts[1]
+
+    if action == "view":
+        if not in_owner_dm:
+            await _answer_callback(query, "Недоступно", show_alert=True)
+            return
+        tab, raw_page = parts[2], parts[3]
+        if tab not in {"users", "groups"}:
+            await _answer_callback(query, "Некорректные данные", show_alert=True)
+            return
+        try:
+            page = int(raw_page)
+        except ValueError:
+            await _answer_callback(query, "Некорректные данные", show_alert=True)
+            return
+        if page < 0:
+            await _answer_callback(query, "Некорректные данные", show_alert=True)
+            return
+        text, keyboard = _build_access_panel(tab=tab, page=page)
+        await _edit_callback_html(query, text, reply_markup=keyboard, toast="Обновлено")
+        return
+
+    kind, raw_target_id = parts[2], parts[3]
+    if kind not in {"user", "group"}:
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
         return
     try:
         target_id = int(raw_target_id)
     except ValueError:
-        await query.answer("Некорректные данные", show_alert=True)
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
         return
     if (kind == "user" and target_id <= 0) or (kind == "group" and target_id >= 0):
-        await query.answer("Некорректные данные", show_alert=True)
+        await _answer_callback(query, "Некорректные данные", show_alert=True)
         return
 
-    kind_label = "пользователь" if kind == "user" else "группа"
-    if action == "allow":
-        saved = (
-            state.allow_user(target_id)
-            if kind == "user"
-            else state.allow_group(target_id)
-        )
-        if not saved:
-            await query.answer("Не удалось сохранить доступ", show_alert=True)
+    if action in {"revoke", "restore"}:
+        if not in_owner_dm:
+            await _answer_callback(query, "Недоступно", show_alert=True)
             return
-        await query.answer("Доступ выдан")
-        updated_text = f"✅ Доступ выдан: {kind_label} {target_id}"
-    else:
-        await query.answer("Игнорировано")
-        updated_text = f"🚫 Игнорировано: {kind_label} {target_id}"
+        if action == "revoke":
+            if kind == "user" and target_id == OWNER_USER_ID:
+                await _answer_callback(
+                    query, "Нельзя отозвать доступ у владельца.", show_alert=True
+                )
+                return
+            saved = (
+                state.deny_user(target_id, owner_id=OWNER_USER_ID)
+                if kind == "user"
+                else state.deny_group(target_id)
+            )
+            toast = "Доступ отозван"
+        else:
+            saved = (
+                state.allow_user(target_id)
+                if kind == "user"
+                else state.allow_group(target_id)
+            )
+            toast = "Доступ возвращён"
+        if not saved:
+            await _answer_callback(
+                query, "Не удалось сохранить изменения доступа.", show_alert=True
+            )
+            return
+        tab = "users" if kind == "user" else "groups"
+        current_page = _current_access_panel_page(message)
+        text, keyboard = _build_access_panel(tab=tab, page=current_page)
+        await _edit_callback_html(query, text, reply_markup=keyboard, toast=toast)
+        return
 
+    if action in {"allow", "ignore", "revoke_knock"}:
+        if action == "allow":
+            saved = (
+                state.allow_user(target_id)
+                if kind == "user"
+                else state.allow_group(target_id)
+            )
+            if not saved:
+                await _answer_callback(
+                    query, "Не удалось сохранить доступ", show_alert=True
+                )
+                return
+            verdict = "allowed"
+            toast = "Доступ выдан"
+        elif action == "ignore":
+            verdict = "ignored"
+            toast = "Игнорировано"
+        else:
+            if kind == "user" and target_id == OWNER_USER_ID:
+                await _answer_callback(
+                    query, "Нельзя отозвать доступ у владельца.", show_alert=True
+                )
+                return
+            saved = (
+                state.deny_user(target_id, owner_id=OWNER_USER_ID)
+                if kind == "user"
+                else state.deny_group(target_id)
+            )
+            if not saved:
+                await _answer_callback(
+                    query, "Не удалось сохранить доступ", show_alert=True
+                )
+                return
+            verdict = "revoked"
+            toast = "Доступ отозван"
+
+        target_key = (kind, target_id)
+        stored = _KNOCK_CONTEXT.get(target_key)
+        if stored is not None:
+            _KNOCK_CONTEXT.move_to_end(target_key)
+            updated_text = ui_panels.render_knock_card(**stored, verdict=verdict)
+        else:
+            updated_text = ui_panels.render_knock_card(
+                kind=kind,
+                target_id=target_id,
+                actor_id=target_id if kind == "user" else None,
+                actor_name=f"ID {target_id}" if kind == "user" else "Неизвестно",
+                username=None,
+                chat_title=f"Чат {target_id}" if kind == "group" else None,
+                preview="",
+                verdict=verdict,
+            )
+        updated_keyboard = ui_panels.knock_keyboard(
+            kind=kind, target_id=target_id, verdict=verdict
+        )
+        await _edit_callback_html(
+            query,
+            updated_text,
+            reply_markup=updated_keyboard,
+            toast=toast,
+        )
+        return
+
+    await _answer_callback(query, "Некорректные данные", show_alert=True)
+
+
+async def _compress_and_persist_history(key: str, history: list, edit_status) -> None:
+    """Summarize ``history``, persist under ``history_lock``, and render HTML outcome."""
+    old_len = len(history)
     try:
-        await query.edit_message_text(text=updated_text)
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            raise
+        new_history = await summarize_history(history, key=key)
+
+        if new_history is history:
+            await edit_status("❌ <b>Не удалось создать резюме.</b>")
+            return
+
+        new_len = len(new_history)
+        # Резюме, которое не короче исходника, — не сжатие. Записывать его
+        # значит платить за вызов и рапортовать «сжат: 11 → 11».
+        if new_len >= old_len:
+            await edit_status(
+                "❌ <b>Резюме не короче исходной истории</b>\n"
+                "<blockquote>История осталась без изменений.</blockquote>"
+            )
+            logger.warning(
+                f"📝 [yellow]Суммаризация не сократила историю {key}:[/] "
+                f"{old_len} → {new_len}"
+            )
+            return
+
+        async with get_history_lock(key):
+            histories[key] = new_history
+            state.chat_tokens.pop(key, None)
+            saved = state.save_history(key)
+        if not saved:
+            await edit_status(
+                "⚠️ <b>Резюме создано, но не записалось в БД</b>\n"
+                "<blockquote>После перезапуска вернётся прежняя история.</blockquote>"
+            )
+            return
+
+        await edit_status(
+            f"✅ <b>Диалог сжат: {old_len} → {new_len} сообщений</b>\n"
+            "<blockquote>Суть разговора сохранена, последние реплики остались нетронутыми.</blockquote>"
+        )
+        logger.info(
+            f"📝 Ручная суммаризация: [green]{old_len} → {new_len}[/] сообщений для {key}"
+        )
+    except Exception:
+        logger.exception("❌ [red]Ошибка ручной суммаризации для %s[/]", key)
+        await edit_status("❌ Не удалось сжать диалог. Попробуйте позже.")
+
 
 @access_required
 @admin_required
@@ -881,7 +1540,7 @@ async def summarize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id
-    is_group = update.effective_chat.type in ['group', 'supergroup']
+    is_group = update.effective_chat.type in ["group", "supergroup"]
     key = get_history_key(chat_id, not is_group, user_id)
 
     async with get_turn_lock(key):
@@ -892,54 +1551,21 @@ async def summarize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         min_for_shrink = SUMMARY_INTERVAL + 1
         if not history or len(history) <= min_for_shrink:
             await update.message.reply_text(
-                f"📝 История слишком короткая для суммаризации "
-                f"(нужно больше {min_for_shrink} сообщений)."
+                "📝 <b>История слишком короткая для сжатия</b>\n"
+                f"<blockquote>Нужно больше {ui_kit.code(min_for_shrink)} сообщений.</blockquote>",
+                **ui_kit.HTML_SEND_KWARGS,
             )
             return
 
-        old_len = len(history)
-        status_msg = await update.message.reply_text("📝 Создаю краткое содержание диалога...")
+        status_msg = await update.message.reply_text(
+            "📝 <b>Создаю краткое содержание диалога...</b>",
+            **ui_kit.HTML_SEND_KWARGS,
+        )
 
-        try:
-            new_history = await summarize_history(history, key=key)
+        async def _edit_status(html_text: str) -> None:
+            await status_msg.edit_text(html_text, **ui_kit.HTML_SEND_KWARGS)
 
-            if new_history is history:
-                await status_msg.edit_text("❌ Не удалось создать резюме.")
-                return
-
-            new_len = len(new_history)
-            # Резюме, которое не короче исходника, — не сжатие. Записывать его
-            # значит платить за вызов и рапортовать «сжат: 11 → 11».
-            if new_len >= old_len:
-                await status_msg.edit_text(
-                    "❌ Резюме не короче исходной истории — оставила как было."
-                )
-                logger.warning(
-                    f"📝 [yellow]Суммаризация не сократила историю {key}:[/] "
-                    f"{old_len} → {new_len}"
-                )
-                return
-
-            async with get_history_lock(key):
-                histories[key] = new_history
-                state.chat_tokens.pop(key, None)
-                saved = state.save_history(key)
-            if not saved:
-                await status_msg.edit_text(
-                    "⚠️ Резюме создано, но не записалось в БД — после перезапуска "
-                    "вернётся прежняя история."
-                )
-                return
-
-            await status_msg.edit_text(
-                f"✅ Диалог сжат: {old_len} → {new_len} сообщений.\n"
-                "Суть разговора сохранена, последние реплики остались нетронутыми."
-            )
-            logger.info(f"📝 Ручная суммаризация: [green]{old_len} → {new_len}[/] сообщений для {key}")
-
-        except Exception as e:
-            await status_msg.edit_text(f"❌ Ошибка при суммаризации: {e}")
-            logger.error(f"❌ [red]Ошибка ручной суммаризации:[/] {e}")
+        await _compress_and_persist_history(key, history, _edit_status)
 
 # ========== ЛОГИКА СКЛЕИВАНИЯ СООБЩЕНИЙ ==========
 

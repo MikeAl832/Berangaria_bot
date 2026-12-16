@@ -28,6 +28,7 @@ from telegram import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeChat,
+    MenuButtonCommands,
     Update,
 )
 from telegram.ext import (
@@ -54,14 +55,16 @@ from berangaria.core import alerts, http_pool, polling_diagnostics, state
 from berangaria.core.httpcore_patch import install_httpcore_tunnel_cleanup
 from berangaria.memory import store as memory_store
 from berangaria.chat.handlers import (
-    start, clear, stats, ping, top, dashboard, dashboard_callback,
-    health_command, access_command, allow_command, deny_command, access_callback,
-    random_chance, summarize_command,
+    start, clear, clear_callback, stats, stats_callback, ping,
+    top, top_callback, dashboard, dashboard_callback,
+    health_command, health_callback,
+    access_command, allow_command, deny_command, access_callback,
+    random_chance, random_callback, summarize_command,
     handle_message, handle_media, handle_video, handle_sticker, handle_voice,
     handle_document, handle_poll,
     handle_edited_message, handle_chat_event, handle_message_reaction, error_handler
 )
-from berangaria.chat.sticker_commands import addpack_command, steal_command
+from berangaria.chat.sticker_commands import addpack_callback, addpack_command, steal_command
 from berangaria.core.utils import now_local, next_summary_run
 
 logger = logging.getLogger(__name__)
@@ -142,6 +145,21 @@ async def _register_bot_commands(bot) -> None:
             )
 
 
+async def _register_menu_button(bot) -> None:
+    """Best-effort setup of Telegram's persistent ``/`` commands menu button."""
+    if bot is None or getattr(bot, "set_chat_menu_button", None) is None:
+        return
+    if (
+        getattr(bot, "_bot_initialized", True) is False
+        and "set_chat_menu_button" not in getattr(bot, "__dict__", {})
+    ):
+        return
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as exc:
+        logger.warning("⚠️ Не удалось установить кнопку меню команд: %s", exc)
+
+
 async def _telegram_post_init(application: Application) -> None:
     """Emit readiness only after PTB has initialized the Telegram bot."""
     logger.info("✅ [bright_green]Бот запущен![/]")
@@ -153,6 +171,7 @@ async def _telegram_post_init(application: Application) -> None:
     if bot is not None:
         polling_diagnostics.install_get_updates_probe(bot)
         await _register_bot_commands(bot)
+        await _register_menu_button(bot)
 
 
 async def _telegram_post_stop(application: Application) -> None:
@@ -443,6 +462,14 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("summarize", summarize_command))
     app.add_handler(CallbackQueryHandler(dashboard_callback, pattern=r"^dashboard:"))
     app.add_handler(CallbackQueryHandler(access_callback, pattern=r"^access:"))
+    app.add_handler(CallbackQueryHandler(top_callback, pattern=r"^top:"))
+    app.add_handler(CallbackQueryHandler(clear_callback, pattern=r"^clear:"))
+    app.add_handler(CallbackQueryHandler(random_callback, pattern=r"^random:"))
+    app.add_handler(CallbackQueryHandler(stats_callback, pattern=r"^stats:"))
+    app.add_handler(CallbackQueryHandler(health_callback, pattern=r"^health:"))
+    app.add_handler(
+        CallbackQueryHandler(addpack_callback, pattern=r"^addpack:cancel:")
+    )
 
     # Правки сообщений: ловим раньше основных хендлеров, чтобы обновить текст в буфере,
     # пока сообщение ещё не ушло в DeepSeek (фильтр матчит только edited_message)

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from berangaria.chat import handlers, media_handlers, message_queue
+from berangaria.chat import handlers, media_handlers, message_queue, ui_kit
 from berangaria.core import state
 
 
@@ -293,13 +293,15 @@ def test_unauthorized_human_dm_and_group_mention_knock_owner_with_inline_buttons
     assert len(bot.sent_messages) == 1
     dm_knock = bot.sent_messages[0]
     assert dm_knock["chat_id"] == 1
-    assert "Иван Петров (@ivan_p)" in dm_knock["text"]
-    assert "501" in dm_knock["text"]
+    assert dm_knock["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert '<a href="tg://user?id=501">Иван Петров</a> (@ivan_p)' in dm_knock["text"]
+    assert "<code>501</code>" in dm_knock["text"]
     assert "[Owner: Mike]" not in dm_knock["text"]
     assert "(Owner: Mike)" in dm_knock["text"]
     buttons = dm_knock["reply_markup"].inline_keyboard[0]
     assert buttons[0].callback_data == "access:allow:user:501"
     assert buttons[1].callback_data == "access:ignore:user:501"
+    assert dm_knock["reply_markup"].inline_keyboard[1][0].copy_text.text == "501"
 
     # 2. Unknown group message WITHOUT mention -> silent, no knock.
     grp_chat = SimpleNamespace(id=-777, type="supergroup", title="Новая группа")
@@ -399,26 +401,38 @@ def test_access_callback_verifies_owner_and_persists_allow_or_ignore(
     assert group_q.answers == [("Недоступно", {"show_alert": True})]
     assert not handlers._check_access_permissions(501, 501, False)
 
-    # Owner allows user via DM callback.
+    # Owner allows user via DM callback (works cleanly even without cached knock context).
     allow_user_q = _FakeCallbackQuery(user_id=1, data="access:allow:user:501")
     asyncio.run(handlers.access_callback(SimpleNamespace(callback_query=allow_user_q), SimpleNamespace()))
     assert handlers._check_access_permissions(501, 501, False)
-    assert allow_user_q.edits[0]["text"].startswith("✅ Доступ выдан:")
-    assert "501" in allow_user_q.edits[0]["text"]
+    assert "✅ <b>Доступ выдан</b>" in allow_user_q.edits[0]["text"]
+    assert "<code>501</code>" in allow_user_q.edits[0]["text"]
+    assert allow_user_q.edits[0]["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert (
+        allow_user_q.edits[0]["reply_markup"].inline_keyboard[0][0].callback_data
+        == "access:revoke_knock:user:501"
+    )
+    assert allow_user_q.answers == [("Доступ выдан", {})]
 
     # Owner allows group via DM callback.
     allow_group_q = _FakeCallbackQuery(user_id=1, data="access:allow:group:-777")
     asyncio.run(handlers.access_callback(SimpleNamespace(callback_query=allow_group_q), SimpleNamespace()))
     assert handlers._check_access_permissions(-777, 888, True)
-    assert allow_group_q.edits[0]["text"].startswith("✅ Доступ выдан:")
-    assert "-777" in allow_group_q.edits[0]["text"]
+    assert "✅ <b>Доступ выдан</b>" in allow_group_q.edits[0]["text"]
+    assert "<code>-777</code>" in allow_group_q.edits[0]["text"]
+    assert allow_group_q.answers == [("Доступ выдан", {})]
 
     # Owner ignores user via DM callback (does not grant access).
     ignore_q = _FakeCallbackQuery(user_id=1, data="access:ignore:user:502")
     asyncio.run(handlers.access_callback(SimpleNamespace(callback_query=ignore_q), SimpleNamespace()))
     assert not handlers._check_access_permissions(502, 502, False)
-    assert ignore_q.edits[0]["text"].startswith("🚫 Игнорировано:")
-    assert "502" in ignore_q.edits[0]["text"]
+    assert "🚫 <b>Запрос проигнорирован</b>" in ignore_q.edits[0]["text"]
+    assert "<code>502</code>" in ignore_q.edits[0]["text"]
+    assert (
+        ignore_q.edits[0]["reply_markup"].inline_keyboard[0][0].callback_data
+        == "access:allow:user:502"
+    )
+    assert ignore_q.answers == [("Игнорировано", {})]
 
 
 def test_owner_access_allow_deny_commands_and_forward_reply(monkeypatch, isolated_db):
@@ -443,17 +457,23 @@ def test_owner_access_allow_deny_commands_and_forward_reply(monkeypatch, isolate
     # Owner in group told private-only.
     grp_upd = _cmd_update(1, chat_type="supergroup")
     asyncio.run(handlers.access_command(grp_upd, SimpleNamespace(args=[])))
-    assert "только в личном чате" in grp_upd.message.replies[0][0]
+    assert (
+        grp_upd.message.replies[0][0]
+        == "Эта команда доступна только владельцу в личном чате."
+    )
 
     # /allow by user ID and group ID.
     upd_u = _cmd_update(1)
     asyncio.run(handlers.allow_command(upd_u, SimpleNamespace(args=["user", "501"])))
-    assert "✅ Доступ выдан" in upd_u.message.replies[0][0]
+    assert "Доступ выдан" in upd_u.message.replies[0][0]
+    assert "<code>501</code>" in upd_u.message.replies[0][0]
+    assert upd_u.message.replies[0][1]["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
     assert handlers._check_access_permissions(501, 501, False)
 
     upd_g = _cmd_update(1)
     asyncio.run(handlers.allow_command(upd_g, SimpleNamespace(args=["-777"])))
-    assert "✅ Доступ выдан" in upd_g.message.replies[0][0]
+    assert "Доступ выдан" in upd_g.message.replies[0][0]
+    assert "<code>-777</code>" in upd_g.message.replies[0][0]
     assert handlers._check_access_permissions(-777, 888, True)
 
     # /allow without args replying to a forwarded user message extracts sender_user.id.
@@ -465,7 +485,10 @@ def test_owner_access_allow_deny_commands_and_forward_reply(monkeypatch, isolate
     )
     upd_fwd = _cmd_update(1, reply_to_message=fwd_reply)
     asyncio.run(handlers.allow_command(upd_fwd, SimpleNamespace(args=[])))
-    assert "✅ Доступ выдан: пользователь 602 (Маша)" == upd_fwd.message.replies[0][0]
+    assert (
+        upd_fwd.message.replies[0][0]
+        == "✅ <b>Доступ выдан:</b> пользователь <code>602</code> (Маша)"
+    )
     assert handlers._check_access_permissions(602, 602, False)
 
     # /allow replying to a hidden-user forward fails cleanly with hint.
@@ -485,21 +508,30 @@ def test_owner_access_allow_deny_commands_and_forward_reply(monkeypatch, isolate
     # /deny revokes user and group.
     upd_deny_u = _cmd_update(1)
     asyncio.run(handlers.deny_command(upd_deny_u, SimpleNamespace(args=["501"])))
-    assert "🚫 Доступ отозван" in upd_deny_u.message.replies[0][0]
+    assert "Доступ отозван" in upd_deny_u.message.replies[0][0]
+    assert "<code>501</code>" in upd_deny_u.message.replies[0][0]
     assert not handlers._check_access_permissions(501, 501, False)
 
     upd_deny_g = _cmd_update(1)
     asyncio.run(handlers.deny_command(upd_deny_g, SimpleNamespace(args=["group", "-100"])))
-    assert "🚫 Доступ отозван" in upd_deny_g.message.replies[0][0]
+    assert "Доступ отозван" in upd_deny_g.message.replies[0][0]
+    assert "<code>-100</code>" in upd_deny_g.message.replies[0][0]
     assert not handlers._check_access_permissions(-100, 888, True)
 
-    # /access displays effective lists + dynamic overrides.
+    # /access displays interactive HTML panel (users tab by default, groups via callback).
     upd_list = _cmd_update(1)
     asyncio.run(handlers.access_command(upd_list, SimpleNamespace(args=[])))
-    text = upd_list.message.replies[0][0]
-    assert "1 (owner)" in text
-    assert "602" in text
-    assert "+extra: 602" in text
-    assert "-revoked: 501" in text
-    assert "-777" in text
-    assert "-revoked: -100" in text
+    users_text, users_kwargs = upd_list.message.replies[0]
+    assert users_kwargs["parse_mode"] == ui_kit.HTML_SEND_KWARGS["parse_mode"]
+    assert "<code>1</code> · 👑 владелец" in users_text
+    assert "<code>602</code> · ➕ добавлен" in users_text
+    assert "<code>501</code> · 🚫 отозван" in users_text
+    tab_row = users_kwargs["reply_markup"].inline_keyboard[0]
+    assert tab_row[0].text == "👤 Пользователи (2)"
+    assert tab_row[1].text == "👥 Группы (1)"
+
+    groups_q = _FakeCallbackQuery(user_id=1, data="access:view:groups:0")
+    asyncio.run(handlers.access_callback(SimpleNamespace(callback_query=groups_q), SimpleNamespace()))
+    groups_text = groups_q.edits[0]["text"]
+    assert "<code>-777</code> · ➕ добавлен" in groups_text
+    assert "<code>-100</code> · 🚫 отозван" in groups_text
